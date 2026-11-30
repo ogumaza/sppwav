@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// The files of a voice pack that the tests build by hand, in the layouts that New Love Plus+ (CTR-P-BLPJ) reads.
+// The files of a voice pack that the tests build by hand: an index or a settings file from its words, and the settings
+// file, the form and the lip-sync file of a pack in the layouts that New Love Plus+ (CTR-P-BLPJ) reads.
 
 #pragma once
 
@@ -13,6 +14,7 @@
 #include "xsflib/bytes.h"
 
 #include "sppwav/spp/lip_sync.h"
+#include "sppwav/spp/pack.h"
 
 namespace sppwav::testing
 {
@@ -33,6 +35,12 @@ inline std::vector<uint8_t> Words(std::initializer_list<uint32_t> words)
 inline std::vector<uint8_t> SettingsFile()
 {
     return Words({23, 1, 1, 16});
+}
+
+// The form of a pack with those settings.
+inline spp::Form Form3ds()
+{
+    return spp::FormOf(spp::ReadSettings(SettingsFile()));
 }
 
 // A lip-sync file of clips of `lengths` bytes: the header, an entry for each clip with the length of a clip of that

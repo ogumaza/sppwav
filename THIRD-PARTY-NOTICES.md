@@ -4,7 +4,7 @@ sppwav is under the MIT licence (`LICENSE`). The library it builds on is under t
 
 | Component | Licence | Use in sppwav |
 |---|---|---|
-| xsflib, Copyright (c) 2026 the xsflib authors | MIT (`externals/xsflib/LICENSE`) | In `externals/xsflib`, a submodule, compiled into sppwav: bounds-checked reads in either byte order, file input and output with UTF-8 paths, WAV files, the command line's options, threads and messages, the console's UTF-8 arguments and output, the Windows version resource and the macOS app's droplet script. |
+| xsflib, Copyright (c) 2026 the xsflib authors | MIT (`externals/xsflib/LICENSE`) | In `externals/xsflib`, a submodule, compiled into sppwav: bounds-checked reads in either byte order, the reader of a frame's bits, file input and output with UTF-8 paths, WAV files, the command line's options, threads and messages, the console's UTF-8 arguments and output, the Windows version resource and the macOS app's droplet script. |
 
 Binary distributions must include the MIT notices of sppwav and xsflib. Shipping `LICENSE` and this file does that.
 The licence text follows.
@@ -13,8 +13,9 @@ The licence text follows.
 
 Nothing in sppwav licenses game data. The voice packs that sppwav reads belong to their copyright holders.
 
-sppwav's codec contains the numeric tables that New Love Plus+'s decoder uses, such as its code trees and its table of
-levels. The decoder uses the exact values to give the game's samples.
+sppwav's codec contains the numeric tables that the decoders of Love Plus+ (Nintendo DS) and New Love Plus+ (Nintendo
+3DS) use, such as their code trees, their table of levels and the tables of their inverse transforms. sppwav's decoder
+uses the exact values to give each game's samples.
 
 ## Licence texts
 

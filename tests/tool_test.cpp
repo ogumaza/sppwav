@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 
-// The export and the import of a small pack that the test builds: three clips coded from the encoder's test signal,
-// with an index, settings and a lip-sync file in the layouts that New Love Plus+ (CTR-P-BLPJ) reads.
+// The export and the import of two small packs that the test builds: three clips coded from the encoder's test signal.
+// One pack has an index, settings and a lip-sync file in the layouts that New Love Plus+ (CTR-P-BLPJ) reads. The other
+// has the index that Love Plus+ for the Nintendo DS (NTR-BOXJ) reads.
 //
 //     sppwav_tool_test                   runs the tests
-//     sppwav_tool_test --write <folder>  empties <folder> and writes the small pack into it, for the sppwav_cli tests
+//     sppwav_tool_test --write <folder>  empties <folder> and writes the files of the sppwav_cli tests into it: the
+//                                        small packs, two packs whose clips aren't whole frames, and folders of
+//                                        WAV files that the import refuses
 
 #include "tool.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -28,6 +33,7 @@
 #include "xsflib/wav.h"
 
 #include "pack_files.h"
+#include "sppwav/g7221/encoder.h"
 #include "sppwav/spp/lip_sync.h"
 #include "sppwav/spp/pack.h"
 #include "test_signals.h"
@@ -39,7 +45,10 @@ namespace fs = std::filesystem;
 
 using xsflib::testing::ReadTestFile;
 
-const sppwav::spp::Settings settings = sppwav::spp::ReadSettings(sppwav::testing::SettingsFile());
+// The sample rate of the WAV files of both forms.
+constexpr uint32_t kWavRate = 32728;
+
+const sppwav::spp::Form form = sppwav::testing::Form3ds();
 
 // The clips of the small pack: the voice of the test signal, its noise and square wave, and a frame of silence.
 std::vector<std::vector<int16_t>> SmallPackClips()
@@ -53,24 +62,52 @@ std::vector<std::vector<int16_t>> SmallPackClips()
     };
 }
 
-// Writes the small pack into `folder`: Voice.spp, voice.bin (the name of the index in another case, as in the game),
-// Voice.dpb and Voice.lip.
-void WriteSmallPack(const fs::path& folder)
+// The clips of the small pack in `pack_form`, one after another, and the length of each.
+struct SmallPack
 {
-    std::vector<uint8_t> pack;
+    std::vector<uint8_t> bytes;
     std::vector<uint32_t> lengths;
+};
+
+SmallPack EncodeSmallPack(const sppwav::spp::Form& pack_form)
+{
+    SmallPack pack;
     for (const std::vector<int16_t>& samples : SmallPackClips())
     {
-        const std::vector<uint8_t> clip = sppwav::spp::EncodeClip(samples, settings);
-        pack.insert(pack.end(), clip.begin(), clip.end());
-        lengths.push_back(static_cast<uint32_t>(clip.size()));
+        const std::vector<uint8_t> clip = sppwav::g7221::Encode(samples, pack_form.frame_bytes, *pack_form.arithmetic);
+        pack.bytes.insert(pack.bytes.end(), clip.begin(), clip.end());
+        pack.lengths.push_back(static_cast<uint32_t>(clip.size()));
     }
 
-    const std::vector<sppwav::spp::Clip> clips = sppwav::spp::LayOutClips(lengths);
+    return pack;
+}
+
+// Writes the small pack of the DS form into `folder`: DsVoice.spp and dsvoice.vtb (the name of the index in another
+// case), with a pair of length 0 at the end of the index.
+void WriteSmallDsPack(const fs::path& folder)
+{
+    using sppwav::spp::kDsForm;
+    const SmallPack pack = EncodeSmallPack(kDsForm);
+    const sppwav::spp::Index index = {.clips = sppwav::spp::LayOutClips(pack.lengths, kDsForm),
+                                      .trailing_pairs = sppwav::testing::Words({0x12345678, 0})};
+
+    fs::create_directories(folder);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "DsVoice.spp", pack.bytes));
+    XSFLIB_REQUIRE(
+        !xsflib::WriteFile(folder / "dsvoice.vtb", sppwav::spp::WriteIndex(index, pack.bytes.size(), kDsForm)));
+}
+
+// Writes the small pack of the 3DS form into `folder`: Voice.spp, voice.bin (the name of the index in another case, as
+// in the game), Voice.dpb and Voice.lip.
+void WriteSmallPack(const fs::path& folder)
+{
+    const auto [pack, lengths] = EncodeSmallPack(form);
+    const std::vector<sppwav::spp::Clip> clips = sppwav::spp::LayOutClips(lengths, form);
 
     fs::create_directories(folder);
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "Voice.spp", pack));
-    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "voice.bin", sppwav::spp::WriteIndex(clips, pack.size())));
+    XSFLIB_REQUIRE(
+        !xsflib::WriteFile(folder / "voice.bin", sppwav::spp::WriteIndex({.clips = clips}, pack.size(), form)));
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "Voice.dpb", sppwav::testing::SettingsFile()));
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "Voice.lip", sppwav::testing::LipSyncFile(lengths)));
 }
@@ -92,41 +129,204 @@ std::vector<uint8_t> WavWithHeader(uint16_t format, uint16_t channels, uint32_t 
     return file;
 }
 
-// The export writes the decode of each clip. The import of the unchanged export writes the pack, the index, the
-// settings and the lip-sync file as they were, byte for byte. The new pack exports like the first.
+// Writes the pack `name` of the 3DS form into `folder`, with its index and its settings. Each of its `count` clips has
+// 45 bytes, with frames of 46 bytes: the export of each clip fails.
+void WriteBrokenPack(const fs::path& folder, const std::string& name, std::size_t count)
+{
+    const std::vector<uint32_t> lengths(count, 45);
+    const std::vector<sppwav::spp::Clip> clips = sppwav::spp::LayOutClips(lengths, form);
+    const std::vector<uint8_t> pack(count * 45);
+
+    fs::create_directories(folder);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / (name + ".spp"), pack));
+    XSFLIB_REQUIRE(
+        !xsflib::WriteFile(folder / (name + ".bin"), sppwav::spp::WriteIndex({.clips = clips}, pack.size(), form)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / (name + ".dpb"), sppwav::testing::SettingsFile()));
+}
+
+// Writes two folders of one WAV file for clip 1 into `folder`, both at 32,000 Hz, the rate of the files that sppwav
+// 0.1.0 exported: old_rate with a 16-bit mono file, and old_rate_stereo with a 16-bit stereo file. old_rate also has
+// ._1.wav, a file of the kind that macOS keeps beside 1.wav on a drive without extended attributes.
+void WriteOldRateFolders(const fs::path& folder)
+{
+    const std::vector<uint8_t> samples(4 * 640);
+
+    fs::create_directories(folder / "old_rate");
+    fs::create_directories(folder / "old_rate_stereo");
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "old_rate" / "._1.wav", std::vector<uint8_t>(82)));
+    XSFLIB_REQUIRE(
+        !xsflib::WriteFile(folder / "old_rate" / "1.wav", WavWithHeader(xsflib::kWavPcm, 1, 32000, 16, samples)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "old_rate_stereo" / "1.wav",
+                                      WavWithHeader(xsflib::kWavPcm, 2, 32000, 16, samples)));
+}
+
+// Exports the pack `pack_name` of `pack_form` in `folder`, with the index `index_name`, and imports the unchanged
+// export. The export writes the decode of each clip. The import writes the pack's `files` as they were, byte for byte,
+// and no other file. The new pack exports like the first.
+void CheckRoundTrip(const fs::path& folder, const std::string& pack_name, const std::string& index_name,
+                    const sppwav::spp::Form& pack_form, const std::vector<std::string>& files)
+{
+    const std::vector<uint8_t> pack = ReadTestFile(folder / (pack_name + ".spp"));
+    const std::vector<sppwav::spp::Clip> clips =
+        sppwav::spp::ReadIndex(ReadTestFile(folder / index_name), pack.size(), pack_form).clips;
+    const fs::path wavs = folder / (pack_name + "_sppwav");
+    const fs::path new_folder = folder / (pack_name + "_sppwav_pack");
+
+    const int exported = sppwav::tool::ExportPack(folder / (pack_name + ".spp"), Options());
+    const int imported = sppwav::tool::ImportFolder(wavs, Options());
+
+    XSFLIB_REQUIRE(exported == 0 && imported == 0);
+    XSFLIB_REQUIRE(clips.size() == 3);
+    XSFLIB_CHECK(static_cast<std::size_t>(
+                     std::distance(fs::directory_iterator(new_folder), fs::directory_iterator())) == files.size());
+    for (const std::string& name : files)
+    {
+        XSFLIB_CHECK(ReadTestFile(new_folder / name) == ReadTestFile(folder / name));
+    }
+
+    XSFLIB_CHECK(sppwav::tool::ExportPack(new_folder / (pack_name + ".spp"), Options()) == 0);
+    for (std::size_t i = 0; i < clips.size(); ++i)
+    {
+        const std::string name = std::to_string(i) + ".wav";
+        const std::vector<int16_t> samples = sppwav::spp::DecodeClip(sppwav::spp::ClipBytes(pack, clips[i]), pack_form);
+        XSFLIB_CHECK(ReadTestFile(wavs / name) == xsflib::WavFile(samples, 1, kWavRate));
+        XSFLIB_CHECK(ReadTestFile(new_folder / (pack_name + "_sppwav") / name) == ReadTestFile(wavs / name));
+    }
+}
+
+// The round trip of a 3DS pack: the pack, the index, the settings and the lip-sync file stay as they were.
 void TestRoundTrip()
 {
     const xsflib::testing::TempFolder temp("sppwav_round_trip");
     WriteSmallPack(temp.Path());
-    const std::vector<uint8_t> pack = ReadTestFile(temp.Path() / "Voice.spp");
+    CheckRoundTrip(temp.Path(), "Voice", "voice.bin", form, {"Voice.spp", "voice.bin", "Voice.dpb", "Voice.lip"});
+}
+
+// The round trip of a DS pack: the pack and the index stay as they were. A clip of another length changes its pair of
+// the index and the offsets after it, and the pair of length 0 stays. There's no lip-sync file to read or to write, and
+// --lip is ignored.
+void TestDsPack()
+{
+    using sppwav::spp::kDsForm;
+    const xsflib::testing::TempFolder temp("sppwav_ds_pack");
+    WriteSmallDsPack(temp.Path());
+    CheckRoundTrip(temp.Path(), "DsVoice", "dsvoice.vtb", kDsForm, {"DsVoice.spp", "dsvoice.vtb"});
+
+    const std::vector<uint8_t> pack = ReadTestFile(temp.Path() / "DsVoice.spp");
     const std::vector<sppwav::spp::Clip> clips =
-        sppwav::spp::ReadIndex(ReadTestFile(temp.Path() / "voice.bin"), pack.size());
+        sppwav::spp::ReadIndex(ReadTestFile(temp.Path() / "dsvoice.vtb"), pack.size(), kDsForm).clips;
+    const fs::path folder = temp.Path() / "DsVoice_sppwav";
+    const fs::path new_folder = temp.Path() / "DsVoice_sppwav_pack";
+    fs::remove_all(new_folder);
 
-    const int exported = sppwav::tool::ExportPack(temp.Path() / "Voice.spp", Options());
-    const int imported = sppwav::tool::ImportFolder(temp.Path() / "Voice_sppwav", Options());
+    // Clip 0 becomes 3 frames, and --lip names a file that isn't there. A lip-sync file beside the pack isn't written.
+    const std::vector<int16_t> samples(1300, 1000);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "0.wav", xsflib::WavFile(samples, 1, kWavRate)));
+    XSFLIB_REQUIRE(
+        !xsflib::WriteFile(temp.Path() / "DsVoice.lip", sppwav::testing::LipSyncFile(std::vector<uint32_t>(3, 40))));
+    sppwav::tool::Options with_lip = Options();
+    with_lip.lip = temp.Path() / "missing.lip";
+    XSFLIB_REQUIRE(sppwav::tool::ImportFolder(folder, with_lip) == 0);
 
-    XSFLIB_CHECK(exported == 0);
-    XSFLIB_CHECK(imported == 0);
-    for (std::size_t i = 0; i < clips.size(); ++i)
+    const std::vector<uint8_t> new_pack = ReadTestFile(new_folder / "DsVoice.spp");
+    const sppwav::spp::Index new_index =
+        sppwav::spp::ReadIndex(ReadTestFile(new_folder / "dsvoice.vtb"), new_pack.size(), kDsForm);
+    XSFLIB_REQUIRE(new_index.clips.size() == 3);
+    XSFLIB_CHECK(new_index.clips[0].offset == 0 && new_index.clips[0].length == 3 * 40);
+    XSFLIB_CHECK(new_index.clips[1].offset == 3 * 40 && new_index.clips[1].length == clips[1].length);
+    XSFLIB_CHECK(new_index.clips[2].offset == 3 * 40 + clips[1].length && new_index.clips[2].length == clips[2].length);
+    XSFLIB_CHECK(new_index.trailing_pairs == sppwav::testing::Words({0x12345678, 0}));
+    const std::vector<uint8_t> clip = sppwav::spp::EncodeClip(samples, kDsForm);
+    XSFLIB_CHECK(std::equal(clip.begin(), clip.end(), new_pack.begin()));
+    XSFLIB_CHECK(std::equal(pack.begin() + clips[1].offset, pack.end(), new_pack.begin() + 3 * 40, new_pack.end()));
+    XSFLIB_CHECK(!fs::exists(new_folder / "DsVoice.lip"));
+
+    // A WAV file at the codec's rate is refused, and so is a changed one that would make a clip of 1 frame. Nothing is
+    // written.
+    fs::remove_all(new_folder);
+    for (const std::vector<uint8_t>& refused :
+         {xsflib::WavFile(samples, 1, 32000), xsflib::WavFile(std::span(samples).first(640), 1, kWavRate)})
     {
-        const std::vector<int16_t> samples = sppwav::spp::DecodeClip(sppwav::spp::ClipBytes(pack, clips[i]), settings);
-        XSFLIB_CHECK(ReadTestFile(temp.Path() / "Voice_sppwav" / (std::to_string(i) + ".wav")) ==
-                     xsflib::WavFile(samples, 1, 32000));
+        XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "0.wav", refused));
+        XSFLIB_CHECK(sppwav::tool::ImportFolder(folder, Options()) == 1);
+        XSFLIB_CHECK(!fs::exists(new_folder));
+    }
+}
+
+// A DS pack beside the index of another version of it. The export and the import with --pack refuse the pack, whether
+// it is longer or shorter than the clips of the index, and write nothing. The pack of the index is read.
+void TestDsIndexOfAnotherPack()
+{
+    const xsflib::testing::TempFolder temp("sppwav_ds_other_pack");
+    WriteSmallDsPack(temp.Path());
+    const std::vector<uint8_t> pack = ReadTestFile(temp.Path() / "DsVoice.spp");
+    const fs::path folder = temp.Path() / "mine";
+    const fs::path wavs = temp.Path() / "DsVoice_sppwav";
+    const fs::path output = temp.Path() / "mine_pack";
+    fs::create_directories(folder);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "0.wav", xsflib::WavFile(std::vector<int16_t>(1280, 100), 1, kWavRate)));
+    sppwav::tool::Options with_pack = Options();
+    with_pack.pack = temp.Path() / "DsVoice.spp";
+
+    for (const std::size_t size : {pack.size() + 40, pack.size() - 40})
+    {
+        std::vector<uint8_t> other = pack;
+        other.resize(size);
+        XSFLIB_REQUIRE(!xsflib::WriteFile(with_pack.pack, other));
+        const std::string message = "the index is of another pack: its clips end at byte " +
+                                    std::to_string(pack.size()) + ", and this pack has " + std::to_string(size) +
+                                    " bytes";
+
+        const std::string export_error =
+            xsflib::testing::ErrorOf<std::runtime_error>([&] { sppwav::tool::ExportPack(with_pack.pack, Options()); });
+        const std::string import_error =
+            xsflib::testing::ErrorOf<std::runtime_error>([&] { sppwav::tool::ImportFolder(folder, with_pack); });
+
+        XSFLIB_CHECK(export_error == message);
+        XSFLIB_CHECK(import_error == "DsVoice.spp: " + message);
+        XSFLIB_CHECK(!fs::exists(wavs) && !fs::exists(output));
     }
 
-    for (const char* name : {"Voice.spp", "voice.bin", "Voice.dpb", "Voice.lip"})
+    XSFLIB_REQUIRE(!xsflib::WriteFile(with_pack.pack, pack));
+    XSFLIB_CHECK(sppwav::tool::ExportPack(with_pack.pack, Options()) == 0);
+    XSFLIB_CHECK(sppwav::tool::ImportFolder(folder, with_pack) == 0);
+    XSFLIB_CHECK(fs::exists(wavs / "0.wav") && fs::exists(output / "DsVoice.spp"));
+}
+
+// The files beside a pack select its form. One of the two files of a 3DS pack beside a DS pack doesn't change the form.
+void TestForms()
+{
+    const xsflib::testing::TempFolder temp("sppwav_forms");
+    WriteSmallPack(temp.Path());
+    WriteSmallDsPack(temp.Path());
+    const auto export_error = [&temp](const fs::path& file)
     {
-        XSFLIB_CHECK(ReadTestFile(temp.Path() / "Voice_sppwav_pack" / name) == ReadTestFile(temp.Path() / name));
+        return xsflib::testing::ErrorOf<std::runtime_error>(
+            [&] { sppwav::tool::ExportPack(temp.Path() / file, Options()); });
+    };
+
+    XSFLIB_CHECK(export_error("dsvoice.vtb") == "this is the index of a pack. Give the pack itself (.spp).");
+    XSFLIB_CHECK(export_error("Voice.dpb") == "this is the settings file of a pack. Give the pack itself (.spp).");
+    for (const auto& [from, to] : {std::pair("voice.bin", "dsvoice.bin"), std::pair("Voice.dpb", "DsVoice.dpb")})
+    {
+        fs::copy_file(temp.Path() / from, temp.Path() / to);
+        const sppwav::tool::Pack ds_pack = sppwav::tool::ReadPack(temp.Path() / "DsVoice.spp");
+        XSFLIB_CHECK(!ds_pack.files.settings && ds_pack.files.index.filename() == "dsvoice.vtb");
+        fs::remove(temp.Path() / to);
     }
 
-    const fs::path new_folder = temp.Path() / "Voice_sppwav_pack";
-    XSFLIB_CHECK(sppwav::tool::ExportPack(new_folder / "Voice.spp", Options()) == 0);
-    for (std::size_t i = 0; i < clips.size(); ++i)
-    {
-        const std::string name = std::to_string(i) + ".wav";
-        XSFLIB_CHECK(ReadTestFile(new_folder / "Voice_sppwav" / name) ==
-                     ReadTestFile(temp.Path() / "Voice_sppwav" / name));
-    }
+    fs::copy_file(temp.Path() / "dsvoice.vtb", temp.Path() / "voice.VTB");
+    XSFLIB_CHECK(export_error("Voice.spp") ==
+                 "voice.VTB, the index of a DS pack, and voice.bin, the index of a 3DS pack, are both beside the pack. "
+                 "Keep only the pack's index.");
+    fs::remove(temp.Path() / "voice.VTB");
+    fs::remove(temp.Path() / "Voice.dpb");
+    XSFLIB_CHECK(export_error("Voice.spp") == "the pack's settings (Voice.dpb) must be beside it, with its name.");
+    fs::remove(temp.Path() / "voice.bin");
+    XSFLIB_CHECK(
+        export_error("Voice.spp") ==
+        "the pack's index (Voice.bin) and settings (Voice.dpb), or the index of a DS pack (Voice.vtb), must be "
+        "beside it, with its name.");
 }
 
 // A changed clip is coded again. The clips after it move, and the new length of the clip is written to the lip-sync
@@ -136,26 +336,31 @@ void TestChangedClip()
     const xsflib::testing::TempFolder temp("sppwav_changed_clip");
     WriteSmallPack(temp.Path());
     const std::vector<uint8_t> pack = ReadTestFile(temp.Path() / "Voice.spp");
-    const std::vector<uint8_t> lip = ReadTestFile(temp.Path() / "Voice.lip");
+
+    // The lip-sync file has a length for clip 0 that sppwav wouldn't write. The import leaves it.
+    std::vector<uint8_t> lip = ReadTestFile(temp.Path() / "Voice.lip");
+    sppwav::spp::SetLipSyncLength(lip, 0, 7);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(temp.Path() / "Voice.lip", lip));
     const std::vector<sppwav::spp::Clip> clips =
-        sppwav::spp::ReadIndex(ReadTestFile(temp.Path() / "voice.bin"), pack.size());
+        sppwav::spp::ReadIndex(ReadTestFile(temp.Path() / "voice.bin"), pack.size(), form).clips;
     XSFLIB_REQUIRE(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", Options()) == 0);
 
     // Clip 1 becomes the voice of the test signal, 2,000 samples longer than clip 0. Clips 0 and 2 aren't imported.
     std::vector<int16_t> samples = sppwav::testing::TestSignal();
     samples.resize(5200);
     const fs::path folder = temp.Path() / "Voice_sppwav";
-    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "1.wav", xsflib::WavFile(samples, 1, 32000)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "1.wav", xsflib::WavFile(samples, 1, kWavRate)));
     fs::remove(folder / "0.wav");
     fs::remove(folder / "2.wav");
 
     const int imported = sppwav::tool::ImportFolder(folder, Options());
 
     XSFLIB_REQUIRE(imported == 0);
-    const std::vector<uint8_t> clip = sppwav::spp::EncodeClip(samples, settings);
+    const std::vector<uint8_t> clip = sppwav::spp::EncodeClip(samples, form);
     const std::vector<uint8_t> new_pack = ReadTestFile(temp.Path() / "Voice_sppwav_pack" / "Voice.spp");
     const std::vector<sppwav::spp::Clip> new_clips =
-        sppwav::spp::ReadIndex(ReadTestFile(temp.Path() / "Voice_sppwav_pack" / "voice.bin"), new_pack.size());
+        sppwav::spp::ReadIndex(ReadTestFile(temp.Path() / "Voice_sppwav_pack" / "voice.bin"), new_pack.size(), form)
+            .clips;
     const std::vector<uint8_t> new_lip = ReadTestFile(temp.Path() / "Voice_sppwav_pack" / "Voice.lip");
     XSFLIB_REQUIRE(new_clips.size() == 3);
     XSFLIB_CHECK(clip.size() == 9 * 46);
@@ -184,10 +389,11 @@ void TestRefusedWav()
     const std::vector<uint8_t> two_samples = {0x10, 0x00, 0x20, 0x00};
     const std::vector<std::pair<const char*, std::vector<uint8_t>>> refused = {
         {"44.1 kHz", WavWithHeader(xsflib::kWavPcm, 1, 44100, 16, two_samples)},
-        {"stereo", WavWithHeader(xsflib::kWavPcm, 2, 32000, 16, two_samples)},
-        {"8-bit", WavWithHeader(xsflib::kWavPcm, 1, 32000, 8, {0x80, 0x81})},
-        {"float", WavWithHeader(xsflib::kWavFloat, 1, 32000, 32, {0, 0, 0, 0})},
-        {"no samples", WavWithHeader(xsflib::kWavPcm, 1, 32000, 16, {})},
+        {"the rate of 0.1.0", WavWithHeader(xsflib::kWavPcm, 1, 32000, 16, two_samples)},
+        {"stereo", WavWithHeader(xsflib::kWavPcm, 2, kWavRate, 16, two_samples)},
+        {"8-bit", WavWithHeader(xsflib::kWavPcm, 1, kWavRate, 8, {0x80, 0x81})},
+        {"float", WavWithHeader(xsflib::kWavFloat, 1, kWavRate, 32, {0, 0, 0, 0})},
+        {"no samples", WavWithHeader(xsflib::kWavPcm, 1, kWavRate, 16, {})},
         {"not a WAV file", {'R', 'I', 'F', 'F'}},
     };
 
@@ -217,7 +423,7 @@ void TestFolders()
     WriteSmallPack(temp.Path());
     const fs::path folder = temp.Path() / "Voice_sppwav";
     fs::create_directories(folder);
-    const std::vector<uint8_t> wav = xsflib::WavFile(std::vector<int16_t>(700, 100), 1, 32000);
+    const std::vector<uint8_t> wav = xsflib::WavFile(std::vector<int16_t>(700, 100), 1, kWavRate);
 
     // A number the pack doesn't have, and two files of one clip.
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "3.wav", wav));
@@ -240,6 +446,15 @@ void TestFolders()
     // 1.wav. The import skips it: a file that it took for a clip would stop the import or fail.
     fs::rename(temp.Path() / "Voice.lip", temp.Path() / "elsewhere.dat");
     XSFLIB_CHECK(xsflib::testing::Throws<std::runtime_error>([&] { sppwav::tool::ImportFolder(folder, Options()); }));
+
+    // A changed clip that keeps its length requires no lip-sync file: clip 2 is one frame.
+    fs::rename(folder / "1.wav", temp.Path() / "1.wav");
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "2.wav", xsflib::WavFile(std::vector<int16_t>(640, 100), 1, kWavRate)));
+    XSFLIB_CHECK(sppwav::tool::ImportFolder(folder, Options()) == 0);
+    fs::remove(folder / "2.wav");
+    fs::remove_all(temp.Path() / "Voice_sppwav_pack");
+    fs::rename(temp.Path() / "1.wav", folder / "1.wav");
+
     sppwav::tool::Options with_lip = Options();
     with_lip.lip = temp.Path() / "elsewhere.dat";
     XSFLIB_CHECK(sppwav::tool::ImportFolder(folder, with_lip) == 0);
@@ -287,7 +502,7 @@ void TestOutputs()
     const std::vector<uint8_t> lip = ReadTestFile(temp.Path() / "Voice.lip");
     const fs::path folder = temp.Path() / "Voice_sppwav";
     fs::create_directories(folder);
-    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "1.wav", xsflib::WavFile(std::vector<int16_t>(700, 100), 1, 32000)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "1.wav", xsflib::WavFile(std::vector<int16_t>(700, 100), 1, kWavRate)));
 
     // The folder of the pack as the output.
     sppwav::tool::Options into_pack_folder = Options();
@@ -333,6 +548,40 @@ void TestOutputs()
     XSFLIB_CHECK(fs::exists(temp.Path() / "mine_pack" / "Voice.lip"));
     XSFLIB_CHECK(exported == 0);
     XSFLIB_CHECK(fs::exists(temp.Path() / "Voice_sppwav" / "2.wav"));
+
+    // The pack that the first import wrote as the pack of a second one: the output folder without --output is the
+    // folder of that pack.
+    sppwav::tool::Options second = Options();
+    second.pack = temp.Path() / "mine_pack" / "Voice.spp";
+    const std::vector<uint8_t> first_pack = ReadTestFile(second.pack);
+    XSFLIB_CHECK(
+        xsflib::testing::Throws<std::runtime_error>([&] { sppwav::tool::ImportFolder(temp.Path() / "mine", second); }));
+    XSFLIB_CHECK(ReadTestFile(second.pack) == first_pack);
+
+    // --output names the folder of an export.
+    sppwav::tool::Options elsewhere = Options();
+    elsewhere.output = temp.Path() / "wavs";
+    XSFLIB_CHECK(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", elsewhere) == 0);
+    XSFLIB_CHECK(fs::exists(temp.Path() / "wavs" / "2.wav"));
+}
+
+// --pack names the pack of an import, also where the folder has the name of the export of another pack.
+void TestPackOption()
+{
+    const xsflib::testing::TempFolder temp("sppwav_pack_option");
+    WriteSmallPack(temp.Path());
+    WriteSmallDsPack(temp.Path());
+    const fs::path folder = temp.Path() / "Voice_sppwav";
+    fs::create_directories(folder);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "2.wav", xsflib::WavFile(std::vector<int16_t>(1280, 100), 1, kWavRate)));
+    sppwav::tool::Options ds_pack = Options();
+    ds_pack.pack = temp.Path() / "DsVoice.spp";
+
+    const int imported = sppwav::tool::ImportFolder(folder, ds_pack);
+
+    XSFLIB_CHECK(imported == 0);
+    XSFLIB_CHECK(fs::exists(temp.Path() / "Voice_sppwav_pack" / "DsVoice.spp"));
+    XSFLIB_CHECK(!fs::exists(temp.Path() / "Voice_sppwav_pack" / "Voice.spp"));
 }
 
 // The lip-sync file in the folder where New Love Plus+ keeps it: SystemData/Lipsync, two folders above Plus/Sound, the
@@ -349,7 +598,7 @@ void TestLipSyncSearch()
     XSFLIB_REQUIRE(!xsflib::WriteFile(lip_sync / "other.lip", sppwav::testing::LipSyncFile(other_lengths)));
     const fs::path folder = sound / "Voice_sppwav";
     fs::create_directories(folder);
-    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "1.wav", xsflib::WavFile(std::vector<int16_t>(700, 100), 1, 32000)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "1.wav", xsflib::WavFile(std::vector<int16_t>(700, 100), 1, kWavRate)));
 
     const int imported = sppwav::tool::ImportFolder(folder, Options());
 
@@ -369,6 +618,32 @@ void TestLipSyncSearch()
     fs::create_directories(lip_sync / "Voice_sppwav");
     fs::copy_file(folder / "1.wav", lip_sync / "Voice_sppwav" / "1.wav");
     XSFLIB_CHECK(sppwav::tool::ImportFolder(lip_sync / "Voice_sppwav", Options()) == 0);
+}
+
+// The names of an export have the digits of the highest clip number: 00.wav to 10.wav for a pack of 11 clips.
+void TestNumberDigits()
+{
+    using sppwav::spp::kDsForm;
+    const xsflib::testing::TempFolder temp("sppwav_number_digits");
+    const std::vector<uint8_t> frame = sppwav::g7221::Encode(std::vector<int16_t>(640), 40, *kDsForm.arithmetic);
+    std::vector<uint8_t> pack;
+    for (int clip = 0; clip < 11; ++clip)
+    {
+        pack.insert(pack.end(), frame.begin(), frame.end());
+    }
+
+    const std::vector<uint32_t> lengths(11, 40);
+    const sppwav::spp::Index index = {.clips = sppwav::spp::LayOutClips(lengths, kDsForm)};
+    XSFLIB_REQUIRE(!xsflib::WriteFile(temp.Path() / "Eleven.spp", pack));
+    XSFLIB_REQUIRE(
+        !xsflib::WriteFile(temp.Path() / "Eleven.vtb", sppwav::spp::WriteIndex(index, pack.size(), kDsForm)));
+
+    const int exported = sppwav::tool::ExportPack(temp.Path() / "Eleven.spp", Options());
+
+    XSFLIB_CHECK(exported == 0);
+    XSFLIB_CHECK(fs::exists(temp.Path() / "Eleven_sppwav" / "00.wav"));
+    XSFLIB_CHECK(fs::exists(temp.Path() / "Eleven_sppwav" / "10.wav"));
+    XSFLIB_CHECK(!fs::exists(temp.Path() / "Eleven_sppwav" / "0.wav"));
 }
 
 // A clip that isn't whole frames fails by itself: the export writes the other clips and returns 1.
@@ -397,18 +672,32 @@ int main(int argc, char** argv)
     {
         fs::remove_all(*folder);
 
-        return xsflib::testing::RunTest("tool --write", [&] { WriteSmallPack(*folder); });
+        const auto write = [&folder]
+        {
+            WriteSmallPack(*folder);
+            WriteSmallDsPack(*folder);
+            WriteBrokenPack(*folder, "Broken", 24);
+            WriteBrokenPack(*folder, "Broken20", 20);
+            WriteOldRateFolders(*folder);
+        };
+
+        return xsflib::testing::RunTest("tool --write", write);
     }
 
     return xsflib::testing::RunTest("tool",
                                     []
                                     {
                                         TestRoundTrip();
+                                        TestDsPack();
+                                        TestDsIndexOfAnotherPack();
+                                        TestForms();
                                         TestChangedClip();
                                         TestRefusedWav();
                                         TestFolders();
                                         TestOutputs();
+                                        TestPackOption();
                                         TestLipSyncSearch();
+                                        TestNumberDigits();
                                         TestExportFailure();
                                     });
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-// The tables of the decoder, from the code.bin of New Love Plus+ (CTR-P-BLPJ). tables.cpp cites the address of each
-// one. They relate to the text of ITU-T G.722.1 (05/2005), Annex C included, in these ways:
+// The tables of the decoders of New Love Plus+ (CTR-P-BLPJ) and of Love Plus+ for the Nintendo DS (NTR-BOXJ).
+// tables.cpp cites the address of each one. The two games have the same tables but for those of the inverse transform:
+// the kDs tables are those of Love Plus+. The tables relate to the text of ITU-T G.722.1 (05/2005), Annex C included,
+// in these ways:
 //
 // - kExpectedBits, kVectorDimension, kMaxIndex, kVectorsPerRegion and kNoiseFill match Tables 1 to 4.
 // - kMaxIndexPlusOneInverse follows from Table 2.
@@ -10,8 +12,9 @@
 // - kEnvelopeTree has the 24 differences from -12 to +11 of clause 3.3 as leaves, and its rows from 13 on repeat row 13
 //   (C.2 f).
 // - kCentroid has kmax + 1 values in each row (C.2 f). The text doesn't list the values.
-// - kWindow is the sine window of C.2 c times 18317, within 1.
-// - The text doesn't list the codes of the trees, kDctCore, kCosMsin or kDctRoundingBits.
+// - kWindow is the sine window of C.2 c times 18317, within 1. kDsWindow is the sine at n, not at n + 0.5, times 18095,
+//   within 3.1.
+// - The text doesn't list the codes of the trees, kDctCore, kCosMsin, their kDs forms or kDctRoundingBits.
 
 #pragma once
 
@@ -20,6 +23,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
+#include "sppwav/g7221/mode.h"
 
 namespace sppwav::g7221
 {
@@ -64,19 +69,20 @@ inline std::span<const std::array<int32_t, 2>> EnvelopeTreeOf(int region)
 // vector index.
 extern const std::array<std::span<const std::array<int32_t, 2>>, 7> kVectorTree;
 
-// The 10-point transform at the core of the DCT-IV, in Q15.
+// The 10-point transform at the core of the DCT-IV, in Q15. Both matrices are symmetric.
 extern const std::array<std::array<int16_t, 10>, 10> kDctCore;
+extern const std::array<std::array<int16_t, 10>, 10> kDsDctCore;
 
 // The rotations of the DCT-IV's stages, for blocks of 20, 40, 80, 160, 320 and 640 points: a pair of cos and msin for
 // each point of a block's first half, in Q14.
-extern const std::array<std::span<const std::array<int16_t, 2>>, 6> kCosMsin;
+extern const CosMsinTables kCosMsin;
+extern const CosMsinTables kDsCosMsin;
 
 // The rounding bits of the DCT-IV's first stage, two for each pair of coefficients, from the top bit of each word.
 extern const std::array<uint32_t, 20> kDctRoundingBits;
 
-// The window w(n) of the inverse transform, sin(pi / 1280 * (n + 0.5)) times 18317 for n from 0 to 639. The first 640
-// entries are the pairs w(i) and w(639 - i) for the frame's first half. The last 640 are the pairs w(320 + i) and
-// w(319 - i) for its second half.
-extern const std::array<int16_t, 1280> kWindow;
+// The window w(n) of the inverse transform for n from 0 to 639.
+extern const std::array<int16_t, 640> kWindow;
+extern const std::array<int16_t, 640> kDsWindow;
 
 } // namespace sppwav::g7221

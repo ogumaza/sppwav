@@ -14,7 +14,7 @@ namespace sppwav::g7221
 namespace
 {
 
-// The range of rms_index that kStandardDeviation covers (0x75e254).
+// The range of the index of a level that kStandardDeviation covers (0x75e254).
 constexpr int kMinLevelIndex = -24;
 constexpr int kMaxLevelIndex = 29;
 
@@ -54,17 +54,44 @@ void CheckFrameBytes(std::size_t frame_bytes)
     }
 }
 
-int32_t RegionLevel(int rms_index)
+int BlockScale(const Categories& rms_index, const Arithmetic& arithmetic)
 {
-    if (rms_index < kMinLevelIndex)
+    if (!arithmetic.has_block_scale)
     {
         return 0;
     }
 
-    return kStandardDeviation[static_cast<std::size_t>(std::min(rms_index, kMaxLevelIndex) - kMinLevelIndex)];
+    int32_t sum = 0;
+    int largest = 0;
+    for (int index : rms_index)
+    {
+        sum += RegionLevel(index, 0);
+        largest = std::max(largest, index - kMinLevelIndex);
+    }
+
+    int scale = 9;
+    while (scale >= 0 && (sum >= 8 || largest > 28))
+    {
+        sum /= 2;
+        largest -= 2;
+        --scale;
+    }
+
+    return scale;
 }
 
-Categories Categorize(const Categories& rms_index, int available_bits, Balances& balances)
+int32_t RegionLevel(int rms_index, int block_scale)
+{
+    const int index = rms_index + 2 * block_scale;
+    if (index < kMinLevelIndex)
+    {
+        return 0;
+    }
+
+    return kStandardDeviation[static_cast<std::size_t>(std::min(index, kMaxLevelIndex) - kMinLevelIndex)];
+}
+
+Categories Categorize(const Categories& rms_index, int available_bits, const Arithmetic& arithmetic, Balances& balances)
 {
     if (available_bits > kEstimateThreshold)
     {
@@ -72,10 +99,12 @@ Categories Categorize(const Categories& rms_index, int available_bits, Balances&
     }
 
     // The offset: the largest whose expected bits reach the estimate less 32, by halving steps.
+    const int wanted_bits = available_bits - 32;
+    const bool no_sum_passes = arithmetic.offset_search_is_unsigned && wanted_bits < 0;
     int offset = -32;
     for (int delta = 32; delta > 0; delta >>= 1)
     {
-        if (ExpectedBits(CategoriesAt(rms_index, offset + delta)) >= available_bits - 32)
+        if (!no_sum_passes && ExpectedBits(CategoriesAt(rms_index, offset + delta)) >= wanted_bits)
         {
             offset += delta;
         }
@@ -137,12 +166,13 @@ Categories Categorize(const Categories& rms_index, int available_bits, Balances&
     return max_categories;
 }
 
-Categories SelectCategorization(Categories categories, const Balances& balances, int selected)
+Categories SelectCategorization(Categories categories, const Balances& balances, int selected,
+                                const Arithmetic& arithmetic)
 {
     for (std::size_t i = 0; selected > 0 && i < balances.size(); ++i)
     {
         int& category = categories[static_cast<std::size_t>(balances[i])];
-        if (category < 7)
+        if (category < 7 || !arithmetic.skips_full_categories)
         {
             ++category;
             --selected;
@@ -173,10 +203,10 @@ int NonzeroCount(const VectorIndices& k)
     return static_cast<int>(std::count_if(k.begin(), k.end(), [](int value) { return value != 0; }));
 }
 
-int32_t Magnitude(int category, int k, int32_t level)
+int32_t Magnitude(int category, int k, int32_t level, const Arithmetic& arithmetic)
 {
     const int32_t centroid = kCentroid[static_cast<std::size_t>(category)][static_cast<std::size_t>(k)];
-    return std::min((centroid * level + 0x800) >> 12, 32767);
+    return std::min((centroid * level + arithmetic.coefficient_rounding) >> 12, 32767);
 }
 
 } // namespace sppwav::g7221

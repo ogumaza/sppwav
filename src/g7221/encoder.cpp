@@ -18,10 +18,7 @@ namespace sppwav::g7221
 namespace
 {
 
-// The range of rms_index in 3.2, in the decoder's terms: the text's index less kRegionZeroBias. The text states -8 to
-// 31, and 1 to 31 for region 0.
-constexpr int kMinRmsIndex = -8 - kRegionZeroBias;
-constexpr int kMaxRmsIndex = 31 - kRegionZeroBias;
+// The smallest rms_index of region 0 in 3.2, in the decoder's terms. The text states 1.
 constexpr int kMinRegionZeroIndex = 1 - kRegionZeroBias;
 
 // The differences of rms_index that the envelope's trees code (3.3).
@@ -33,6 +30,10 @@ constexpr int kCodedCategories = 7;
 constexpr std::array<double, kCodedCategories> kStepSize = {0.35355339059327373, 0.5, 0.70710678118654752, 1.0,
                                                             1.4142135623730951,  2.0, 2.8284271247461903};
 constexpr std::array<double, kCodedCategories> kDeadZone = {0.3, 0.33, 0.36, 0.39, 0.42, 0.45, 0.5};
+
+// The bits that a frame has to have left after the categorization bits where the search of clause 6 for the offset is
+// unsigned: it compares with the bits left less 32 (0x20020b0).
+constexpr int kSearchBits = 32;
 
 // The most vectors in a region (Table 3).
 constexpr int kMaxVectors = 10;
@@ -185,6 +186,11 @@ public:
         }
     }
 
+    int BitsLeft() const
+    {
+        return std::max(static_cast<int>(16 * words_.size()) - static_cast<int>(position_), 0);
+    }
+
     void FillWithOnes()
     {
         while (position_ < 16 * words_.size())
@@ -211,17 +217,19 @@ struct RegionBits
     std::array<Code, 2 * kMaxVectors> piece = {};
 };
 
-// Quantizes the 20 coefficients of a region of `level` in `category` and codes them (3.5 and 3.7). The decoder reads a
-// sign bit for each nonzero quantization index. It assigns the bits in turn to the coefficients whose values come out
-// over 0 (0x75e378). A nonzero index whose value rounds to 0 at a low level therefore uses a sign bit at the end of the
-// vector's bits. The encoder writes a one there.
-RegionBits CodeRegion(std::span<const double> coefficients, int32_t level, int category)
+// Quantizes the 20 coefficients of a region of `level` in `category` and codes them (3.5 and 3.7). The coefficients are
+// times `block_gain` in the scale of `level`. The decoder reads a sign bit for each nonzero quantization index. It
+// assigns the bits in turn to the coefficients whose values come out over 0 (0x75e378, 0x20015c8). A nonzero index
+// whose value comes out as 0 at a low level therefore uses a sign bit at the end of the vector's bits. The encoder
+// writes a one there.
+RegionBits CodeRegion(std::span<const double> coefficients, double block_gain, int32_t level, int category,
+                      const Arithmetic& arithmetic)
 {
     const std::size_t c = static_cast<std::size_t>(category);
     const VectorCodes& codes = Tables().vectors[c];
     const int dimension = kVectorDimension[c];
     const int base = kMaxIndex[c] + 1;
-    const double scale = level > 0 ? 1.0 / (kStepSize[c] * level) : 0.0;
+    const double scale = level > 0 ? block_gain / (kStepSize[c] * level) : 0.0;
 
     RegionBits bits;
     for (int n = 0; n < kVectorsPerRegion[c]; ++n)
@@ -245,7 +253,7 @@ RegionBits CodeRegion(std::span<const double> coefficients, int32_t level, int c
         int sign_count = 0;
         for (int j = 0; j < dimension; ++j)
         {
-            if (Magnitude(category, k[static_cast<std::size_t>(j)], level) > 0)
+            if (Magnitude(category, k[static_cast<std::size_t>(j)], level, arithmetic) > 0)
             {
                 signs = (signs << 1) | (vector[static_cast<std::size_t>(j)] >= 0.0 ? 1u : 0u);
                 ++sign_count;
@@ -320,11 +328,11 @@ int EnvelopeBits(const Categories& rms_index)
 }
 
 // Raises the lowest regions of `rms_index`, a step at a time, until the envelope has at most `bits` bits. The decoder
-// reads the envelope and the categorization bits with no test of the frame's end (0x75e0c0, 0x75e6a0). The game would
+// reads the envelope and the categorization bits with no test of the frame's end (0x75e0c0, 0x75e6a0). The games would
 // read what a frame has no room for from the memory after the frame. An envelope of the text's range can have 385
 // bits, more than a frame of 368: its regions rise and fall by 24 dB or more from one to the next. A level envelope has
-// 68 bits, and the smallest frame has room for it (kMinFrameBytes). The test for a level envelope only ends the loop
-// if `bits` is ever less.
+// 68 bits, and the smallest frame has room for it (kMinFrameBytes). Frames of under 14 bytes have no room for
+// kSearchBits after it. The test for a level envelope ends the loop there.
 Categories FitEnvelope(Categories rms_index, int bits)
 {
     while (EnvelopeBits(rms_index) > bits)
@@ -347,7 +355,8 @@ Categories FitEnvelope(Categories rms_index, int bits)
 
 } // namespace
 
-void EncodeFrame(std::span<const double, kFrameSamples> coefficients, std::span<uint8_t> frame)
+void EncodeFrame(std::span<const double, kFrameSamples> coefficients, const Arithmetic& arithmetic,
+                 std::span<uint8_t> frame)
 {
     CheckFrameBytes(frame.size());
 
@@ -355,7 +364,8 @@ void EncodeFrame(std::span<const double, kFrameSamples> coefficients, std::span<
     const int frame_bits = static_cast<int>(8 * frame.size());
 
     // The envelope: rms_index(0) in 5 bits, then the code of each difference.
-    const Categories rms_index = FitEnvelope(QuantizeEnvelope(coefficients), frame_bits - kCategorizationBits);
+    const int reserved_bits = kCategorizationBits + (arithmetic.offset_search_is_unsigned ? kSearchBits : 0);
+    const Categories rms_index = FitEnvelope(QuantizeEnvelope(coefficients), frame_bits - reserved_bits);
     writer.Put(static_cast<uint32_t>(rms_index[0] + kRegionZeroBias), kRegionZeroBits);
     for (int r = 1; r < kRegions; ++r)
     {
@@ -364,32 +374,36 @@ void EncodeFrame(std::span<const double, kFrameSamples> coefficients, std::span<
     }
 
     // The bits of each region in each category that codes coefficients.
+    const int block_scale = BlockScale(rms_index, arithmetic);
+    const double block_gain = std::ldexp(1.0, block_scale);
     std::array<std::array<RegionBits, kCodedCategories>, kRegions> regions;
     for (int r = 0; r < kRegions; ++r)
     {
         const std::span<const double> region(coefficients.data() + r * kRegionSize, kRegionSize);
         for (int c = 0; c < kCodedCategories; ++c)
         {
-            regions[r][static_cast<std::size_t>(c)] = CodeRegion(region, RegionLevel(rms_index[r]), c);
+            regions[r][static_cast<std::size_t>(c)] =
+                CodeRegion(region, block_gain, RegionLevel(rms_index[r], block_scale), c, arithmetic);
         }
     }
 
-    // The categorization (3.6): the first that fits the bits left, else the one that requires the fewest.
+    // The categorization (3.6): the first that fits the bits left, else the one that requires the fewest. A game that
+    // checks frames plays a frame whose bits run out only in the last categorization.
     const int available_bits = frame_bits - EnvelopeBits(rms_index) - kCategorizationBits;
     Balances balances;
-    const Categories first = Categorize(rms_index, available_bits, balances);
+    const Categories first = Categorize(rms_index, available_bits, arithmetic, balances);
     int selected = 0;
     int fewest = std::numeric_limits<int>::max();
     for (int s = 0; s < kCategorizations; ++s)
     {
-        const Categories categories = SelectCategorization(first, balances, s);
+        const Categories categories = SelectCategorization(first, balances, s, arithmetic);
         int total = 0;
         for (int r = 0; r < kRegions; ++r)
         {
             total += categories[r] < kCodedCategories ? regions[r][static_cast<std::size_t>(categories[r])].total : 0;
         }
 
-        if (total < fewest)
+        if (total < fewest || (arithmetic.checks_frames && s == kCategorizations - 1))
         {
             selected = s;
             fewest = total;
@@ -403,18 +417,26 @@ void EncodeFrame(std::span<const double, kFrameSamples> coefficients, std::span<
     }
 
     // The categorization bits, then the regions in order. The writer drops what doesn't fit. The decoder reads the
-    // regions from there on as category 7 (0x75e2b8).
+    // regions from there on as category 7 (0x75e2b8, 0x200162c). A game that checks frames also checks that the bits
+    // where a vector's sign bits don't fit are ones.
     writer.Put(static_cast<uint32_t>(selected), kCategorizationBits);
-    const Categories categories = SelectCategorization(first, balances, selected);
+    const Categories categories = SelectCategorization(first, balances, selected, arithmetic);
     for (int r = 0; r < kRegions; ++r)
     {
         if (categories[r] < kCodedCategories)
         {
             const RegionBits& bits = regions[r][static_cast<std::size_t>(categories[r])];
-            for (int i = 0; i < bits.pieces; ++i)
+            for (int i = 0; i < bits.pieces; i += 2)
             {
-                writer.Put(bits.piece[static_cast<std::size_t>(i)].bits,
-                           bits.piece[static_cast<std::size_t>(i)].length);
+                const Code& code = bits.piece[static_cast<std::size_t>(i)];
+                const Code& signs = bits.piece[static_cast<std::size_t>(i + 1)];
+                writer.Put(code.bits, code.length);
+                if (arithmetic.checks_frames && signs.length > writer.BitsLeft())
+                {
+                    writer.FillWithOnes();
+                }
+
+                writer.Put(signs.bits, signs.length);
             }
         }
     }
@@ -426,7 +448,7 @@ void EncodeFrame(std::span<const double, kFrameSamples> coefficients, std::span<
     }
 }
 
-std::vector<uint8_t> Encode(std::span<const int16_t> samples, std::size_t frame_bytes)
+std::vector<uint8_t> Encode(std::span<const int16_t> samples, std::size_t frame_bytes, const Arithmetic& arithmetic)
 {
     CheckFrameBytes(frame_bytes);
 
@@ -439,8 +461,8 @@ std::vector<uint8_t> Encode(std::span<const int16_t> samples, std::size_t frame_
     for (std::size_t k = 0; k < frames; ++k)
     {
         const std::span<const int16_t, 2 * kFrameSamples> window(blocks.data() + k * kFrameSamples, 2 * kFrameSamples);
-        const std::array<double, kFrameSamples> coefficients = ForwardTransform(window);
-        EncodeFrame(coefficients, std::span<uint8_t>(bytes).subspan(k * frame_bytes, frame_bytes));
+        const std::array<double, kFrameSamples> coefficients = ForwardTransform(window, arithmetic);
+        EncodeFrame(coefficients, arithmetic, std::span<uint8_t>(bytes).subspan(k * frame_bytes, frame_bytes));
     }
 
     return bytes;

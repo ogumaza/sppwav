@@ -3,10 +3,11 @@
 #include "tool.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -26,7 +27,6 @@
 #include "xsflib/text.h"
 #include "xsflib/wav.h"
 
-#include "sppwav/g7221/mode.h"
 #include "sppwav/spp/lip_sync.h"
 #include "sppwav/spp/pack.h"
 
@@ -160,20 +160,55 @@ fs::path OutputFolder(const fs::path& input, const std::string& name, const Opti
     return options.output.empty() ? input.parent_path() / xsflib::PathFromUtf8(name) : options.output;
 }
 
-// Prints the error of `item`, a clip or a file of the input `input`, from any thread.
-void PrintError(std::mutex& mutex, const fs::path& input, const std::string& item, const std::string& message)
+// The errors of the clips or the files of one input, from any thread. Add prints the first kPrintedErrors and only
+// counts the rest. Every file of a folder in a format that sppwav doesn't read has an error, and a pack can have tens
+// of thousands of clips.
+class Errors
 {
-    const std::lock_guard lock(mutex);
-    std::fprintf(stderr, "error: %s: %s: %s\n", Name(input).c_str(), item.c_str(), message.c_str());
-}
+public:
+    explicit Errors(const fs::path& input) : input_(Name(input))
+    {
+    }
 
-// The index (.bin) and the settings (.dpb) beside `pack` with the pack's name, in any case of ASCII letters. Throws
-// std::runtime_error when either is missing, and when the extension of `pack` is that of another file of a pack or of
-// a WAV file.
+    // Records the error `message` of `item`, a clip or a file of the input.
+    void Add(const std::string& item, const std::string& message)
+    {
+        const std::lock_guard lock(mutex_);
+        if (count_++ < kPrintedErrors)
+        {
+            std::fprintf(stderr, "error: %s: %s: %s\n", input_.c_str(), item.c_str(), message.c_str());
+        }
+    }
+
+    // Prints the count of the errors that Add didn't print, once every thread has finished. Returns the count of all
+    // the errors.
+    std::size_t Finish()
+    {
+        const std::lock_guard lock(mutex_);
+        if (count_ > kPrintedErrors)
+        {
+            std::fprintf(stderr, "error: %s: errors not shown: %zu\n", input_.c_str(), count_ - kPrintedErrors);
+        }
+
+        return count_;
+    }
+
+private:
+    static constexpr std::size_t kPrintedErrors = 20;
+
+    std::string input_;
+    std::mutex mutex_;
+    std::size_t count_ = 0;
+};
+
+// The files beside `pack` with the pack's name, in any case of ASCII letters: the index of a DS pack (.vtb), or the
+// index (.bin) and the settings (.dpb) of a 3DS pack. A .vtb with only one of the two files of a 3DS pack is the index
+// of a DS pack. Throws std::runtime_error when the files of neither form are there, when those of both are, and when
+// the extension of `pack` is that of another file of a pack or of a WAV file.
 PackFiles FindPackFiles(const fs::path& pack)
 {
     static constexpr std::pair<std::string_view, std::string_view> kOtherFiles[] = {
-        {".bin", "index"}, {".dpb", "settings file"}, {".lip", "lip-sync file"}};
+        {".bin", "index"}, {".vtb", "index"}, {".dpb", "settings file"}, {".lip", "lip-sync file"}};
     const std::string extension = Extension(pack);
     for (const auto& [other, what] : kOtherFiles)
     {
@@ -190,13 +225,26 @@ PackFiles FindPackFiles(const fs::path& pack)
 
     const fs::path folder = FolderOf(pack);
     const std::string stem = xsflib::Utf8(pack.stem());
+    const std::optional<fs::path> ds_index = FindBeside(folder, stem, ".vtb");
     const std::optional<fs::path> index = FindBeside(folder, stem, ".bin");
     const std::optional<fs::path> settings = FindBeside(folder, stem, ".dpb");
+    if (ds_index && index && settings)
+    {
+        throw std::runtime_error(Name(*ds_index) + ", the index of a DS pack, and " + Name(*index) +
+                                 ", the index of a 3DS pack, are both beside the pack. Keep only the pack's index.");
+    }
+
+    if (ds_index)
+    {
+        return {.pack = pack, .index = *ds_index};
+    }
+
     if (!index || !settings)
     {
         throw std::runtime_error("the pack's " + std::string(!index ? "index (" + stem + ".bin)" : "") +
                                  (!index && !settings ? " and " : "") +
                                  (!settings ? "settings (" + stem + ".dpb)" : "") +
+                                 (!index && !settings ? ", or the index of a DS pack (" + stem + ".vtb)," : "") +
                                  " must be beside it, with its name.");
     }
 
@@ -210,10 +258,14 @@ Pack ReadPack(const fs::path& path)
     Pack pack;
     pack.files = FindPackFiles(path);
     pack.bytes = ReadWhole(pack.files.pack);
-    pack.settings_file = ReadWhole(pack.files.settings);
-    pack.settings = spp::ReadSettings(pack.settings_file);
-    spp::CheckSupported(pack.settings);
-    pack.clips = spp::ReadIndex(ReadWhole(pack.files.index), pack.bytes.size());
+    pack.form = spp::kDsForm;
+    if (pack.files.settings)
+    {
+        pack.settings_file = ReadWhole(*pack.files.settings);
+        pack.form = spp::FormOf(spp::ReadSettings(pack.settings_file));
+    }
+
+    pack.index = spp::ReadIndex(ReadWhole(pack.files.index), pack.bytes.size(), pack.form);
 
     return pack;
 }
@@ -227,32 +279,30 @@ int ExportPack(const fs::path& path, const Options& options)
 {
     const Clock::time_point start = Clock::now();
     const Pack pack = ReadPack(path);
+    const std::vector<spp::Clip>& clips = pack.index.clips;
     const fs::path folder = ExportFolder(path, options);
     MakeFolder(folder);
-    std::printf("%s: %zu clips -> %s\n", Name(path).c_str(), pack.clips.size(), xsflib::Utf8(folder).c_str());
+    std::printf("%s: %zu clips -> %s\n", Name(path).c_str(), clips.size(), xsflib::Utf8(folder).c_str());
     std::fflush(stdout);
 
-    const int digits = NumberDigits(pack.clips.size());
-    std::mutex print_mutex;
-    std::atomic<std::size_t> failed{0};
+    const int digits = NumberDigits(clips.size());
+    Errors errors(path);
     const auto export_clip = [&](std::size_t clip)
     {
         try
         {
-            const std::vector<int16_t> samples =
-                spp::DecodeClip(spp::ClipBytes(pack.bytes, pack.clips[clip]), pack.settings);
-            Write(folder / ClipFileName(clip, digits), xsflib::WavFile(samples, 1, g7221::kSampleRate));
+            const std::vector<int16_t> samples = spp::DecodeClip(spp::ClipBytes(pack.bytes, clips[clip]), pack.form);
+            Write(folder / ClipFileName(clip, digits), xsflib::WavFile(samples, 1, pack.form.wav_rate));
         }
         catch (const std::exception& e)
         {
-            PrintError(print_mutex, path, "clip " + std::to_string(clip), e.what());
-            ++failed;
+            errors.Add("clip " + std::to_string(clip), e.what());
         }
     };
-    xsflib::cli::RunParallel(pack.clips.size(), options.threads, export_clip);
+    xsflib::cli::RunParallel(clips.size(), options.threads, export_clip);
 
-    std::printf("done: %zu exported, %zu failed, %.1f s\n", pack.clips.size() - failed, failed.load(),
-                xsflib::SecondsSince(start));
+    const std::size_t failed = errors.Finish();
+    std::printf("done: %zu exported, %zu failed, %.1f s\n", clips.size() - failed, failed, xsflib::SecondsSince(start));
 
     return failed > 0 ? 1 : 0;
 }
@@ -294,8 +344,9 @@ fs::path PackOfFolder(const fs::path& folder, const Options& options)
 }
 
 // The WAV files of `folder` whose names are a clip number, by number. Prints a note for a .wav file with another name.
-// Throws std::runtime_error when the folder can't be read, for a number that the pack doesn't have, and for two files
-// of one clip.
+// A file whose name starts with a dot gets no note: on a drive without extended attributes, macOS keeps a file such as
+// ._00012.wav beside each file. Throws std::runtime_error when the folder can't be read, for a number that the pack
+// doesn't have, and for two files of one clip.
 std::map<std::size_t, fs::path> ClipFiles(const fs::path& folder, std::size_t count)
 {
     std::error_code error;
@@ -314,7 +365,11 @@ std::map<std::size_t, fs::path> ClipFiles(const fs::path& folder, std::size_t co
         const std::optional<int64_t> number = xsflib::ParseInteger(stem, {.base = 10, .minus = false}, &why);
         if (!number && why == xsflib::IntegerError::kNotNumber)
         {
-            std::printf("note: skipped %s: the name isn't a clip number\n", Name(path).c_str());
+            if (!stem.starts_with('.'))
+            {
+                std::printf("note: skipped %s: the name isn't a clip number\n", Name(path).c_str());
+            }
+
             continue;
         }
 
@@ -336,8 +391,9 @@ std::map<std::size_t, fs::path> ClipFiles(const fs::path& folder, std::size_t co
     return files;
 }
 
-// The samples of a WAV file for a clip. Throws std::runtime_error for any format but 16-bit mono at 32 kHz.
-std::vector<int16_t> ClipSamples(const fs::path& path)
+// The samples of a WAV file for a clip of `form`. Throws std::runtime_error for any format but 16-bit mono at the rate
+// of the form.
+std::vector<int16_t> ClipSamples(const fs::path& path, const spp::Form& form)
 {
     xsflib::WavContents wav;
     try
@@ -360,7 +416,7 @@ std::vector<int16_t> ClipSamples(const fs::path& path)
         problems.push_back(std::to_string(wav.channels.size()) + " channels");
     }
 
-    if (wav.rate != g7221::kSampleRate)
+    if (wav.rate != form.wav_rate)
     {
         problems.push_back(std::to_string(wav.rate) + " Hz");
     }
@@ -373,7 +429,19 @@ std::vector<int16_t> ClipSamples(const fs::path& path)
             list += (i + 1 == problems.size() ? " and " : ", ") + problems[i];
         }
 
-        throw std::runtime_error("the file is " + list + ". sppwav reads only 16-bit mono WAV files at 32000 Hz.");
+        const std::string rate = std::to_string(form.wav_rate) + " Hz";
+        std::string message = "the file is " + list + ". sppwav reads only 16-bit mono WAV files at " + rate + ".";
+        // The advice for a file that sppwav 0.1.0 exported, where the rate is all that is wrong with the file. The step
+        // that keeps the edits of a file comes first: a new export replaces the file.
+        if (problems.size() == 1 && form.old_wav_rate != 0 && wav.rate == form.old_wav_rate)
+        {
+            message += " If sppwav 0.1.0 exported the file, set its sample rate to " + rate +
+                       " without resampling, or export the pack again. An export writes over the WAV files in its "
+                       "folder. Resample a new recording to " +
+                       rate + ".";
+        }
+
+        throw std::runtime_error(message);
     }
 
     return std::move(wav.channels.front());
@@ -429,13 +497,20 @@ std::vector<LipSync> FindLipSync(const fs::path& pack, std::size_t count)
     return found;
 }
 
-// The lip-sync file of `pack`: --lip, or the one that FindLipSync finds, or nothing when it finds none. Throws
-// std::runtime_error when the file of --lip can't be read or doesn't fit the pack, and when FindLipSync finds two.
+// The lip-sync file of `pack`: --lip, or the one that FindLipSync finds, or nothing when it finds none. Nothing in a
+// form whose lip-sync files contain no lengths. Throws std::runtime_error when the file of --lip can't be read or
+// doesn't fit the pack, and when FindLipSync finds two.
 std::optional<LipSync> ReadLipSync(const Pack& pack, const Options& options)
 {
+    if (!pack.form.lip_sync_has_lengths)
+    {
+        return std::nullopt;
+    }
+
+    const std::size_t clip_count = pack.index.clips.size();
     if (options.lip.empty())
     {
-        std::vector<LipSync> found = FindLipSync(pack.files.pack, pack.clips.size());
+        std::vector<LipSync> found = FindLipSync(pack.files.pack, clip_count);
         if (found.size() > 1)
         {
             throw std::runtime_error("more than one lip-sync file fits the pack: " + xsflib::Utf8(found[0].path) +
@@ -456,10 +531,10 @@ std::optional<LipSync> ReadLipSync(const Pack& pack, const Options& options)
         throw std::runtime_error(Name(lip.path) + ": " + e.what());
     }
 
-    if (count != pack.clips.size())
+    if (count != clip_count)
     {
         throw std::runtime_error(Name(lip.path) + ": it has " + std::to_string(count) + " clips, and the pack " +
-                                 std::to_string(pack.clips.size()));
+                                 std::to_string(clip_count));
     }
 
     return lip;
@@ -504,18 +579,20 @@ ImportInputs ReadImportInputs(const fs::path& folder, const Options& options)
         throw std::runtime_error(Name(pack) + ": " + e.what());
     }
 
-    const std::map<std::size_t, fs::path> files = ClipFiles(folder, inputs.pack.clips.size());
+    const std::size_t clip_count = inputs.pack.index.clips.size();
+    const std::map<std::size_t, fs::path> files = ClipFiles(folder, clip_count);
     if (files.empty())
     {
         throw std::runtime_error("no WAV file here has a clip number as its name, such as " +
-                                 ClipFileName(0, NumberDigits(inputs.pack.clips.size())));
+                                 ClipFileName(0, NumberDigits(clip_count)));
     }
 
     inputs.files.assign(files.begin(), files.end());
     inputs.lip = ReadLipSync(inputs.pack, options);
     inputs.output = OutputFolder(folder, Name(folder) + std::string(kImportSuffix), options);
 
-    std::vector<fs::path> read = {inputs.pack.files.pack, inputs.pack.files.index, inputs.pack.files.settings};
+    // The index and the settings are in the folder of the pack.
+    std::vector<fs::path> read = {inputs.pack.files.pack};
     if (inputs.lip)
     {
         read.push_back(inputs.lip->path);
@@ -534,19 +611,19 @@ struct ImportedClips
 };
 
 // Imports the WAV files of `inputs` as clips, on `threads` threads. A clip that keeps its bytes is returned with no
-// bytes: the pack already contains them. Prints the error of each file that fails, as an error of `folder`.
+// bytes: the pack already contains them. Reports the error of each file that fails as an error of `folder` (Errors).
 ImportedClips ImportClips(const ImportInputs& inputs, const fs::path& folder, unsigned threads)
 {
     ImportedClips imported = {.clips = std::vector<spp::ImportedClip>(inputs.files.size())};
-    std::mutex print_mutex;
-    std::atomic<std::size_t> failed{0};
+    Errors errors(folder);
     const auto import_clip = [&](std::size_t job)
     {
         const auto& [clip, file] = inputs.files[job];
         try
         {
-            const std::span<const uint8_t> bytes = spp::ClipBytes(inputs.pack.bytes, inputs.pack.clips[clip]);
-            imported.clips[job] = spp::ImportClip(bytes, ClipSamples(file), inputs.pack.settings);
+            const std::span<const uint8_t> bytes = spp::ClipBytes(inputs.pack.bytes, inputs.pack.index.clips[clip]);
+            const std::vector<int16_t> samples = ClipSamples(file, inputs.pack.form);
+            imported.clips[job] = spp::ImportClip(bytes, samples, inputs.pack.form);
             if (imported.clips[job].kept)
             {
                 imported.clips[job].bytes = {};
@@ -554,13 +631,12 @@ ImportedClips ImportClips(const ImportInputs& inputs, const fs::path& folder, un
         }
         catch (const std::exception& e)
         {
-            PrintError(print_mutex, folder, Name(file), e.what());
-            ++failed;
+            errors.Add(Name(file), e.what());
         }
     };
     xsflib::cli::RunParallel(inputs.files.size(), threads, import_clip);
 
-    imported.failed = failed;
+    imported.failed = errors.Finish();
 
     return imported;
 }
@@ -575,47 +651,49 @@ struct NewPack
 
 NewPack LayOut(const Pack& pack, const std::vector<const std::vector<uint8_t>*>& replaced)
 {
-    std::vector<uint32_t> lengths(pack.clips.size());
-    for (std::size_t clip = 0; clip < pack.clips.size(); ++clip)
+    const std::vector<spp::Clip>& clips = pack.index.clips;
+    std::vector<uint32_t> lengths(clips.size());
+    for (std::size_t clip = 0; clip < clips.size(); ++clip)
     {
-        lengths[clip] = replaced[clip] ? static_cast<uint32_t>(replaced[clip]->size()) : pack.clips[clip].length;
+        lengths[clip] = replaced[clip] ? static_cast<uint32_t>(replaced[clip]->size()) : clips[clip].length;
     }
 
-    NewPack layout = {.clips = spp::LayOutClips(lengths)};
+    NewPack layout = {.clips = spp::LayOutClips(lengths, pack.form)};
     layout.bytes.reserve(layout.clips.empty() ? 0
                                               : layout.clips.back().offset + std::size_t{layout.clips.back().length});
-    for (std::size_t clip = 0; clip < pack.clips.size(); ++clip)
+    for (std::size_t clip = 0; clip < clips.size(); ++clip)
     {
         const std::span<const uint8_t> bytes =
-            replaced[clip] ? std::span<const uint8_t>(*replaced[clip]) : spp::ClipBytes(pack.bytes, pack.clips[clip]);
+            replaced[clip] ? std::span<const uint8_t>(*replaced[clip]) : spp::ClipBytes(pack.bytes, clips[clip]);
         layout.bytes.insert(layout.bytes.end(), bytes.begin(), bytes.end());
     }
 
     return layout;
 }
 
-// Writes the pack of `inputs` with the clips of `imported` into the output folder, with its index, its settings and its
-// lip-sync file. Sets the length of each clip that was coded again in the lip-sync file. Returns the count of those
-// clips. Throws std::runtime_error, before anything is written, when a clip changed length and the pack has no lip-sync
-// file.
+// Writes the pack of `inputs` with the clips of `imported` into the output folder, with its index and the settings and
+// the lip-sync file that it has. Sets the length of each clip that was coded again in the lip-sync file. Returns the
+// count of those clips. Throws std::runtime_error, before anything is written, when a clip changed length and the pack
+// has no lip-sync file in a form whose lip-sync file contains the lengths.
 std::size_t WriteNewPack(ImportInputs& inputs, const std::vector<spp::ImportedClip>& imported)
 {
     const Pack& pack = inputs.pack;
+    const std::vector<spp::Clip>& clips = pack.index.clips;
     std::size_t encoded = 0;
     bool lengths_changed = false;
-    std::vector<const std::vector<uint8_t>*> replaced(pack.clips.size(), nullptr);
+    std::vector<const std::vector<uint8_t>*> replaced(clips.size(), nullptr);
     for (std::size_t job = 0; job < imported.size(); ++job)
     {
         if (!imported[job].kept)
         {
             const std::size_t clip = inputs.files[job].first;
             replaced[clip] = &imported[job].bytes;
-            lengths_changed = lengths_changed || imported[job].bytes.size() != pack.clips[clip].length;
+            lengths_changed = lengths_changed || imported[job].bytes.size() != clips[clip].length;
             ++encoded;
         }
     }
 
-    if (lengths_changed && !inputs.lip)
+    if (lengths_changed && pack.form.lip_sync_has_lengths && !inputs.lip)
     {
         throw std::runtime_error(
             "clips changed length, and no lip-sync file (.lip) of the pack is beside it or in "
@@ -623,7 +701,8 @@ std::size_t WriteNewPack(ImportInputs& inputs, const std::vector<spp::ImportedCl
     }
 
     const NewPack layout = LayOut(pack, replaced);
-    for (std::size_t clip = 0; clip < pack.clips.size(); ++clip)
+    const spp::Index index = {.clips = layout.clips, .trailing_pairs = pack.index.trailing_pairs};
+    for (std::size_t clip = 0; clip < clips.size(); ++clip)
     {
         if (inputs.lip && replaced[clip])
         {
@@ -633,8 +712,12 @@ std::size_t WriteNewPack(ImportInputs& inputs, const std::vector<spp::ImportedCl
 
     MakeFolder(inputs.output);
     Write(inputs.output / pack.files.pack.filename(), layout.bytes);
-    Write(inputs.output / pack.files.index.filename(), spp::WriteIndex(layout.clips, layout.bytes.size()));
-    Write(inputs.output / pack.files.settings.filename(), pack.settings_file);
+    Write(inputs.output / pack.files.index.filename(), spp::WriteIndex(index, layout.bytes.size(), pack.form));
+    if (pack.files.settings)
+    {
+        Write(inputs.output / pack.files.settings->filename(), pack.settings_file);
+    }
+
     if (inputs.lip)
     {
         Write(inputs.output / inputs.lip->path.filename(), inputs.lip->bytes);

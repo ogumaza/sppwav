@@ -1,9 +1,11 @@
 # sppwav
 
-sppwav exports the voice clips of Nintendo 3DS voice packs (`.spp`) to WAV files, and imports WAV files back into the
-pack. A voice pack is three files: the pack itself (`.spp`), its index (`.bin`) and its settings (`.dpb`). New Love
-Plus+ keeps its speech in such a pack, `Siren14Voice.spp`, coded in ITU-T G.722.1 Annex C. The game reads the length of
-each clip from a lip-sync file (`.lip`).
+sppwav exports the voice clips of Nintendo DS and Nintendo 3DS voice packs (`.spp`) to WAV files, and imports WAV files
+back into the pack. Two games keep their speech in such a pack, `Siren14Voice.spp`, coded in ITU-T G.722.1 Annex C:
+
+- **Love Plus+ (Nintendo DS).** The pack is two files: the pack itself (`.spp`) and its index (`.vtb`).
+- **New Love Plus+ (Nintendo 3DS).** The pack is three files: the pack itself (`.spp`), its index (`.bin`) and its
+  settings (`.dpb`). The game reads the length of each clip from a lip-sync file (`.lip`).
 
 Drop a pack onto `sppwav.exe` on Windows or `Sppwav.app` on macOS to export it. Drop the folder of WAV files onto it to
 import them. The output is written to a folder beside each input. From a terminal:
@@ -14,9 +16,9 @@ sppwav [options] <pack.spp | folder> [...]
   -o, --output DIR  write to DIR (one input only)
   --pack FILE       import into a copy of the pack FILE, not of the one that
                     the folder's name gives
-  --lip FILE        the pack's lip-sync file (.lip), for an import that changes
-                    a clip's length (default: the one beside the pack or in
-                    SystemData/Lipsync of the game's files)
+  --lip FILE        the lip-sync file (.lip) of a 3DS pack, for an import that
+                    changes a clip's length (default: the one beside the pack
+                    or in SystemData/Lipsync of the game's files)
   --jobs N          use N threads, from 1 to 1024 (default: all)
   --version         show the version
   -h, --help        show this help
@@ -25,42 +27,65 @@ sppwav [options] <pack.spp | folder> [...]
 ## Export
 
 sppwav writes each clip to a WAV file named by its number, such as `00012.wav`, in the folder `<pack name>_sppwav`
-beside the pack. The first clip is number 0, and the numbers have as many digits as the highest one. The index and the
-settings must be beside the pack, with the pack's name. The case of the letters doesn't matter: New Love Plus+ names its
-index `Siren14voice.bin`. An export into a folder that already has WAV files writes over those with the same names.
+beside the pack. The first clip is number 0, and the numbers have as many digits as the highest one. The index must be
+beside the pack, with the pack's name, and so must the settings of a 3DS pack. The case of the letters doesn't matter:
+New Love Plus+ names its index `Siren14voice.bin`. An export into a folder that already has WAV files writes over those
+with the same names.
 
-Each WAV file is 16-bit mono at 32,000 Hz, and contains exactly what the game's decoder makes of the clip, at full
-volume. A clip of N frames becomes 640 × N samples, 20 ms for each frame. At the bit rate of New Love Plus+, the WAV
-files use about 28 times the disk space of the pack.
+Each WAV file is 16-bit mono at 32,728 Hz, and contains exactly what the game's decoder makes of the clip, at full
+volume. A clip of N frames becomes 640 × N samples, 19.55 ms for each frame. The files are at 32,728 Hz because both
+consoles play the clips at 32,728.5 Hz. The codec's nominal rate is 32,000 Hz. The WAV files use 32 times the disk space
+of the pack of Love Plus+, and about 28 times that of New Love Plus+.
 
 ## Import
 
 A folder imports into the pack that it was exported from: the folder `Siren14Voice_sppwav` imports into
-`Siren14Voice.spp` beside it. `--pack` names another pack. sppwav writes the new pack, its index and its settings into
-the folder `<folder name>_pack` beside the input folder, with the names of the files it read. When it finds the pack's
-lip-sync file, it writes that file there too. It never changes the files it reads. The new folder contains a whole
-pack, and sppwav can export it again.
+`Siren14Voice.spp` beside it. `--pack` names another pack. sppwav writes the new pack and its index into the folder
+`<folder name>_pack` beside the input folder, with the names of the files it read. For a 3DS pack, it writes the
+settings there too, and the lip-sync file when it finds one. It never changes the files it reads. The new folder
+contains a whole pack, and sppwav can export it again.
 
 - Each WAV file whose name is a clip number replaces that clip. Leading zeros don't matter: `12.wav` and `00012.wav`
-  both name clip 12. The folder may contain only the clips that changed. The other clips stay as they are.
-- A WAV file must be 16-bit mono at 32,000 Hz. sppwav refuses any other format and writes nothing. Convert a
-  recording in an audio editor first.
+  both name clip 12. The folder may contain only the clips that changed. The other clips stay as they are. sppwav
+  prints a note for a WAV file with another name and skips it.
+- A WAV file must be 16-bit mono at 32,728 Hz. sppwav refuses any other format and writes nothing. Convert a
+  recording to this format in an audio editor first. The game then plays it at its pitch and speed.
+- sppwav 0.1.0 exported WAV files at 32,000 Hz, and the import refuses them. To keep a file that you edited, set its
+  sample rate to 32,728 Hz without resampling. For the other files, export the pack again: the export writes over the
+  WAV files in its folder, the edited ones too. A new recording that you prepared at 32,000 Hz has to be resampled to
+  32,728 Hz.
 - A WAV file that is the same as the export of its clip keeps the clip's bytes. An unchanged export therefore imports
-  to the same pack, index and lip-sync file, byte for byte.
+  to the same files, byte for byte.
 - Any other WAV file is coded again. Sample 1 of the WAV file is sample 1 of the clip. The clip ends at the next whole
-  20 ms, with silence after the last sample.
-- The codec's transform blends each 20 ms frame with the one before it. A clip's first frame has nothing before it, so
-  the first 20 ms of a new recording come out faded in. To keep the attack of a recording, start the WAV file with
-  20 ms of silence. End it with 20 ms of silence, and the game plays nothing past the clip.
+  frame of 640 samples, with silence after the last sample.
+- The codec's transform blends each frame with the one before it. A clip's first frame has nothing before it, so the
+  first 640 samples (about 20 ms) of a new recording come out faded in. To keep the attack of a recording, start the WAV
+  file with 640 samples of silence.
+
+In Love Plus+ (Nintendo DS):
+
+- The files are `/sys/Siren14Voice.spp` and `/sys/Siren14Voice.vtb` in the game's file system.
+- The game doesn't play about the last 39 ms of a clip. Of a clip of up to 1,920 samples, it plays about the first
+  20 ms. The export contains the whole clip. End a WAV file with 1,280 samples of silence, and nothing of a recording
+  is lost.
+- A new clip has at least 2 frames. After a clip of one frame, the game can play part of another clip. sppwav refuses a
+  changed WAV file of 640 samples or fewer: add silence up to 1,280 samples.
+- A clip can have at most 1,640 frames, or 32.07 s. sppwav refuses a longer WAV file. A new pack must have fewer than
+  268,435,456 bytes.
+- When a clip's length changes, the index gets the new length. The game reads the clip's time, for the mouth too, from
+  it. sppwav changes no mouth shapes.
+
+In New Love Plus+ (Nintendo 3DS):
+
+- The files are `/Plus/Sound/Siren14Voice.spp`, `/Plus/Sound/Siren14voice.bin`, `/Plus/Sound/Siren14Voice.dpb` and
+  `/SystemData/Lipsync/lipsync_jpn.lip` in the game's RomFS. sppwav finds the lip-sync file when it is beside the pack,
+  or in `SystemData/Lipsync` of a copy of the RomFS that keeps its folders.
+- End a WAV file with 640 samples of silence, and the game plays nothing past the clip ([Limits](#limits)).
 - The game loads a clip only while the clips that it has loaded, the new one included, have fewer than 393,216 bytes
-  in all. A clip can therefore have at most 393,215 bytes: 8,548 frames, or 170.96 s. sppwav refuses a longer WAV file.
+  in all. A clip can therefore have at most 393,215 bytes: 8,548 frames, or 167.15 s. sppwav refuses a longer WAV file.
 - When a clip's length changes, the lip-sync file gets the new length. The game reads the clip's time from it. The
   mouth shapes of the clip stay as they were. Such an import requires the lip-sync file: name it with `--lip` if sppwav
   doesn't find it.
-
-In New Love Plus+, the files are `/Plus/Sound/Siren14Voice.spp`, `/Plus/Sound/Siren14voice.bin`,
-`/Plus/Sound/Siren14Voice.dpb` and `/SystemData/Lipsync/lipsync_jpn.lip` in the game's RomFS. sppwav finds the
-lip-sync file when it is beside the pack, or in `SystemData/Lipsync` of a copy of the RomFS that keeps its folders.
 
 ## Drag and drop
 
@@ -74,25 +99,31 @@ sppwav reports an input that fails and continues with the others.
 
 ## The codec
 
-The clips are coded in ITU-T G.722.1 Annex C, in its 14 kHz mode, at 18,400 bit/s: 32,000 samples a second, 20 ms frames
-of 46 bytes. sppwav decodes a clip to the same samples as the game's decoder, bit for bit. The game's decoder differs
-from the text of the Recommendation in two ways, and sppwav follows the game. It reads 5 categorization control bits,
-where the text of Annex C (C.2 g) names four. It also accepts any multiple of 16 bits a frame, where the text names 480,
-640 and 960. The encoder follows the Recommendation's encoder, with the game's code tables.
+The clips are coded in ITU-T G.722.1 Annex C, in its 14 kHz mode: 32,000 samples a second and frames of 20 ms. Love
+Plus+ has 16,000 bit/s (frames of 40 bytes), and New Love Plus+ has 18,400 bit/s (46 bytes). sppwav decodes a clip of
+either game to the same samples as that game's decoder, bit for bit. The games' decoders differ from the text of the
+Recommendation in two ways, and sppwav follows the games. They read 5 categorization control bits, where the text of
+Annex C (C.2 g) names four. The text names frames of 480, 640 and 960 bits. The frames of Love Plus+ have 320 bits, and
+the decoder of New Love Plus+ accepts any multiple of 16 bits. The encoder follows the Recommendation's encoder, with
+the games' code tables.
+
+The decoder of the DS game has other arithmetic than that of the 3DS game. It scales each frame by its level, and it
+checks each frame. In place of a frame with an error, it plays the frame before it again, and silence if that frame had
+an error too. It starts each clip from a new decoder. Every frame that sppwav's encoder makes passes the check.
 
 ## Limits
 
-- After the last frame of a clip, the game's mixer plays the rest of the overlap for 20 ms more. It plays this tail after
-  an imported clip too. The export leaves the tail out. In New Love Plus+, the peak of this tail is under −40 dBFS in
-  99.9 % of the clips, and the loudest reaches −13.1 dBFS.
-- The game uses one decoder for all the clips, and the random values of its noise fill carry over from one clip to the
-  next. The export decodes each clip from a new decoder. The noise that the export fills in has the same level as the
-  noise that the game plays, but differs sample for sample. A replaced clip changes the filled noise of the clips that
-  the game plays after it.
+- After the last frame of a clip, the mixer of New Love Plus+ plays the rest of the overlap for one frame (640 samples)
+  more. It plays this tail after an imported clip too. The export leaves the tail out. The peak of this tail is under
+  −40 dBFS in 99.9 % of the clips, and the loudest reaches −13.1 dBFS.
+- New Love Plus+ uses one decoder for all the clips, and the random values of its noise fill carry over from one clip to
+  the next. The export decodes each clip from a new decoder. The noise that the export fills in has the same level as
+  the noise that the game plays, but differs sample for sample. A replaced clip changes the filled noise of the clips
+  that the game plays after it.
 - A damaged clip can decode differently from the game. Where a frame's envelope or its categorization bits run past the
-  end of the frame, or a level is below the codec's lowest, the game's decoder reads the memory around its data. sppwav
-  reads zeros there. sppwav's encoder makes no such frame.
-- Only mono packs in the 14 kHz mode are supported, the only kind that New Love Plus+ has.
+  end of the frame, or a level in a 3DS pack is below the codec's lowest, the game's decoder reads the memory around its
+  data. sppwav reads zeros there. sppwav's encoder makes no such frame.
+- Only mono packs in the 14 kHz mode are supported, the only kind that the two games have.
 
 ## Building
 

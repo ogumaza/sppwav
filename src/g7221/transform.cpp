@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <utility>
 
 #include "g7221/tables.h"
 
@@ -70,9 +71,10 @@ void SplitStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t, k
     }
 }
 
-// The 10-point transform of each block of 10 (0x75deac), in Q15 with rounding. The sums wrap at 32 bits as the game's
-// multiply-accumulate does.
-void CoreStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t, kFrameSamples> out)
+// The 10-point transform of each block of 10 (0x75deac, 0x2001e44), in Q15 with rounding. The sums wrap at 32 bits as
+// the games' sums do.
+void CoreStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t, kFrameSamples> out,
+               const Arithmetic& arithmetic)
 {
     for (int block = 0; block < kCoreBlocks; ++block)
     {
@@ -82,23 +84,26 @@ void CoreStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t, kF
             uint32_t sum = 0;
             for (int j = 0; j < kCoreSize; ++j)
             {
-                sum += static_cast<uint32_t>(int32_t{in[first + j]} * kDctCore[k][j]);
+                sum += static_cast<uint32_t>(int32_t{in[first + j]} * (*arithmetic.dct_core)[k][j]);
             }
 
-            out[first + k] = ShiftSaturate(static_cast<int32_t>(sum + 0x4000), 15);
+            out[first + k] = arithmetic.core_rounds_after_shift
+                                 ? ShiftSaturate((static_cast<int32_t>(sum) >> 14) + 1, 1)
+                                 : ShiftSaturate(static_cast<int32_t>(sum + 0x4000), 15);
         }
     }
 }
 
-// One stage of rotations (0x75df44), for sets of 640 >> `stage` points. Point i of a set's first half and point i of
-// its second half turn by the pair i of the stage's table. The even points and the odd points turn in opposite senses.
-// The results are written to point i from the front and point i from the back.
-void RotationStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t, kFrameSamples> out, int stage)
+// One stage of rotations (0x75df44, 0x2001c08), for sets of 640 >> `stage` points. Point i of a set's first half and
+// point i of its second half turn by the pair i of the stage's table. The even points and the odd points turn in
+// opposite senses. The results are written to point i from the front and point i from the back.
+void RotationStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t, kFrameSamples> out, int stage,
+                   const Arithmetic& arithmetic)
 {
     const int sets = 1 << stage;
     const int size = kFrameSamples >> stage;
     const int half = size / 2;
-    const std::span<const std::array<int16_t, 2>> table = kCosMsin[kSplitStages - stage];
+    const std::span<const std::array<int16_t, 2>> table = (*arithmetic.cos_msin)[kSplitStages - stage];
     for (int set = 0; set < sets; ++set)
     {
         const int first = set * size;
@@ -123,19 +128,13 @@ void RotationStage(std::span<const int16_t, kFrameSamples> in, std::span<int16_t
 }
 
 // The angles of the forward transform are whole multiples of pi / kHalfTurn. The angle of the DCT-IV,
-// pi / 640 * (m + 0.5) * (n + 0.5), is pi / 2560 * (2m + 1) * (2n + 1). The angle of the window, pi / 1280 * (n + 0.5),
-// is pi / 2560 * (2n + 1).
+// pi / 640 * (m + 0.5) * (n + 0.5), is pi / 2560 * (2m + 1) * (2n + 1). The angle of the window is
+// pi / 2560 * (2n + phase).
 constexpr int kHalfTurn = 4 * kFrameSamples;
 constexpr int kTurn = 2 * kHalfTurn;
 constexpr int kRightAngle = kHalfTurn / 2;
 constexpr int kEighthTurn = kHalfTurn / 4;
 constexpr double kPi = 3.141592653589793;
-
-// The scale of the game's integer DCT-IV against the DCT-IV of the text: a least-squares fit of Dct4 to the transform
-// gives 0.97637 to 0.97642 for each of the 640 coefficients. The window of the inverse transform is the sine window
-// times 18317 / 8192.
-constexpr double kGameDctScale = 0.97639;
-constexpr double kGameWindowScale = 18317.0 / 8192.0;
 
 // sin(x) and cos(x) for x from 0 to pi / 4, by their Taylor series up to x^23 and x^22. Only additions, multiplications
 // and divisions: every platform computes the same values.
@@ -188,10 +187,10 @@ std::array<double, kTurn> MakeCosines()
     return cosines;
 }
 
-// The DCT-IV of 640 points in 16-bit integers, as the game computes it: a first stage that halves each pair's sum and
+// The DCT-IV of 640 points in 16-bit integers, as the games compute it: a first stage that halves each pair's sum and
 // difference with rounding bits from a table, five more stages of sums and differences, a 10-point transform of each
 // block of 10, and six stages of rotations.
-std::array<int16_t, kFrameSamples> Dct4(std::span<const int16_t, kFrameSamples> in)
+std::array<int16_t, kFrameSamples> Dct4(std::span<const int16_t, kFrameSamples> in, const Arithmetic& arithmetic)
 {
     std::array<int16_t, kFrameSamples> a;
     std::array<int16_t, kFrameSamples> b;
@@ -202,12 +201,12 @@ std::array<int16_t, kFrameSamples> Dct4(std::span<const int16_t, kFrameSamples> 
         std::swap(a, b);
     }
 
-    CoreStage(a, b);
+    CoreStage(a, b, arithmetic);
     std::swap(a, b);
 
     for (int stage = kSplitStages; stage >= 0; --stage)
     {
-        RotationStage(a, b, stage);
+        RotationStage(a, b, stage, arithmetic);
         std::swap(a, b);
     }
 
@@ -216,18 +215,25 @@ std::array<int16_t, kFrameSamples> Dct4(std::span<const int16_t, kFrameSamples> 
 
 } // namespace
 
-std::array<int16_t, kFrameSamples> InverseTransform::Run(std::span<const int16_t, kFrameSamples> coefficients)
+std::array<int16_t, kFrameSamples> InverseTransform::Run(std::span<const int16_t, kFrameSamples> coefficients,
+                                                         int block_scale)
 {
     constexpr int kHalf = kFrameSamples / 2;
-    const std::array<int16_t, kFrameSamples> u = Dct4(coefficients);
+    std::array<int16_t, kFrameSamples> u = Dct4(coefficients, *arithmetic_);
 
-    // The window, the overlap and the add (0x76b6f8), in Q13 with rounding.
+    // The shift by the block scale (0x2001f2c), rounded down. A shift left wraps at 16 bits.
+    for (int16_t& value : u)
+    {
+        value = static_cast<int16_t>(block_scale >= 0 ? value >> block_scale : value * (1 << -block_scale));
+    }
+
+    // The window, the overlap and the add (0x76b6f8, 0x2001f6c), in Q13 with rounding.
+    const std::array<int16_t, kFrameSamples>& window = *arithmetic_->window;
     std::array<int16_t, kFrameSamples> samples;
-    const int16_t* second = kWindow.data() + kFrameSamples;
     for (int i = 0; i < kHalf; ++i)
     {
-        const int32_t first_half = kWindow[2 * i] * u[kHalf - 1 - i] + kWindow[2 * i + 1] * old_[i];
-        const int32_t second_half = second[2 * i] * u[i] - second[2 * i + 1] * old_[kHalf - 1 - i];
+        const int32_t first_half = window[i] * u[kHalf - 1 - i] + window[kFrameSamples - 1 - i] * old_[i];
+        const int32_t second_half = window[kHalf + i] * u[i] - window[kHalf - 1 - i] * old_[kHalf - 1 - i];
         samples[i] = ShiftSaturate(first_half + 0x1000, 13);
         samples[kHalf + i] = ShiftSaturate(second_half + 0x1000, 13);
     }
@@ -237,17 +243,19 @@ std::array<int16_t, kFrameSamples> InverseTransform::Run(std::span<const int16_t
     return samples;
 }
 
-std::array<double, kFrameSamples> ForwardTransform(std::span<const int16_t, 2 * kFrameSamples> samples)
+std::array<double, kFrameSamples> ForwardTransform(std::span<const int16_t, 2 * kFrameSamples> samples,
+                                                   const Arithmetic& arithmetic)
 {
     constexpr int kHalf = kFrameSamples / 2;
     static const std::array<double, kTurn> kCosines = MakeCosines();
 
-    // The window w(n) = sin(pi / 1280 * (n + 0.5)) for n from 0 to 1279, computed as the cosine of the angle less a
-    // right angle. Then the overlap of C.2: the first half of the result folds the first 640 samples, the second half
-    // the last 640.
-    const auto windowed = [&samples](int n)
+    // The window, the same from both ends, computed as the cosine of the angle less a right angle. Then the overlap of
+    // C.2: the first half of the result folds the first 640 samples, the second half the last 640.
+    const auto windowed = [&samples, &arithmetic](int n)
     {
-        const std::size_t q = static_cast<std::size_t>((2 * n + 1 + kTurn - kRightAngle) % kTurn);
+        const int place = std::min(n, 2 * kFrameSamples - 1 - n);
+        const int angle = 2 * place + arithmetic.forward_window_phase;
+        const std::size_t q = static_cast<std::size_t>((angle + kTurn - kRightAngle) % kTurn);
         return kCosines[q] * samples[static_cast<std::size_t>(n)];
     };
 
@@ -260,7 +268,6 @@ std::array<double, kFrameSamples> ForwardTransform(std::span<const int16_t, 2 * 
 
     // The DCT-IV: coefficient m is the sum of folded[n] * cos(pi / 640 * (m + 0.5) * (n + 0.5)), scaled so that the
     // game's inverse transform returns the samples.
-    constexpr double kScale = 1.0 / (kHalf * kGameDctScale * kGameWindowScale);
     std::array<double, kFrameSamples> coefficients;
     for (int m = 0; m < kFrameSamples; ++m)
     {
@@ -277,7 +284,7 @@ std::array<double, kFrameSamples> ForwardTransform(std::span<const int16_t, 2 * 
             }
         }
 
-        coefficients[static_cast<std::size_t>(m)] = sum * kScale;
+        coefficients[static_cast<std::size_t>(m)] = sum * arithmetic.forward_scale;
     }
 
     return coefficients;
