@@ -196,6 +196,15 @@ Index ReadIndex(std::span<const uint8_t> index, uint64_t pack_size, const Form& 
     return result;
 }
 
+std::string ClipName(std::size_t clip, std::size_t count)
+{
+    const std::size_t digits = std::to_string(count > 0 ? count - 1 : 0).size();
+    std::string name = std::to_string(clip);
+    name.insert(0, digits - std::min(digits, name.size()), '0');
+
+    return name;
+}
+
 std::span<const uint8_t> ClipBytes(std::span<const uint8_t> pack, const Clip& clip)
 {
     if (uint64_t{clip.offset} + clip.length > pack.size())

@@ -66,6 +66,9 @@ void PrintUsage(std::FILE* out)
         "  --lip FILE        the lip-sync file (.lip) of a 3DS pack, for an import that\n"
         "                    changes a clip's length (default: the one beside the pack\n"
         "                    or in SystemData/Lipsync of the game's files)\n"
+        "  --scripts DIR     export a 3DS pack with clips.tsv, a list of the lines that\n"
+        "                    play each clip, from New Love Plus+'s scripts (.dbin2) in\n"
+        "                    DIR and the folders below it\n"
         "  --jobs N          use N threads, from 1 to 1024 (default: all)\n"
         "  --version         show the version\n"
         "  -h, --help        show this help\n",
@@ -92,6 +95,12 @@ int TakeOption(const std::string& a, OptionValue& value, sppwav::tool::Options& 
     if (a == "--lip")
     {
         options.lip = xsflib::PathFromUtf8(value());
+        return 0;
+    }
+
+    if (a == "--scripts")
+    {
+        options.scripts = xsflib::PathFromUtf8(value());
         return 0;
     }
 

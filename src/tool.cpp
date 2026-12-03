@@ -27,6 +27,8 @@
 #include "xsflib/text.h"
 #include "xsflib/wav.h"
 
+#include "sppwav/script/clip_list.h"
+#include "sppwav/script/lines.h"
 #include "sppwav/spp/lip_sync.h"
 #include "sppwav/spp/pack.h"
 
@@ -45,6 +47,9 @@ constexpr std::string_view kExportSuffix = "_sppwav";
 
 // The folder of an import's output is the input folder's name with this after it, beside the input folder.
 constexpr std::string_view kImportSuffix = "_pack";
+
+// The list of clips in the folder of an export with --scripts.
+constexpr const char* kClipListName = "clips.tsv";
 
 std::string Name(const fs::path& path)
 {
@@ -92,13 +97,14 @@ void MakeFolder(const fs::path& folder)
     }
 }
 
-// The files of `folder` whose extension is `extension` in any case of ASCII letters, in the order of their paths. Sets
-// `error` when the folder can't be read.
+// The files of `folder` whose extension is `extension` in any case of ASCII letters, in the order of their paths. With
+// fs::recursive_directory_iterator as `Iterator`, the files of the folders below it too. Sets `error` when a folder
+// can't be read.
+template <typename Iterator = fs::directory_iterator>
 std::vector<fs::path> FilesWithExtension(const fs::path& folder, std::string_view extension, std::error_code& error)
 {
     std::vector<fs::path> files;
-    for (fs::directory_iterator entry(folder, error); !error && entry != fs::directory_iterator();
-         entry.increment(error))
+    for (Iterator entry(folder, error); !error && entry != Iterator(); entry.increment(error))
     {
         std::error_code no_file;
         if (entry->is_regular_file(no_file) && Extension(entry->path()) == extension)
@@ -131,27 +137,9 @@ std::optional<fs::path> FindBeside(const fs::path& folder, const std::string& st
     return found.empty() ? std::nullopt : std::optional<fs::path>(found.front());
 }
 
-// The digits of the highest clip number of a pack of `count` clips.
-int NumberDigits(std::size_t count)
+std::string ClipFileName(std::size_t clip, std::size_t count)
 {
-    int digits = 1;
-    for (std::size_t highest = count > 0 ? count - 1 : 0; highest >= 10; highest /= 10)
-    {
-        ++digits;
-    }
-
-    return digits;
-}
-
-std::string ClipFileName(std::size_t clip, int digits)
-{
-    std::string number = std::to_string(clip);
-    if (number.size() < static_cast<std::size_t>(digits))
-    {
-        number.insert(0, static_cast<std::size_t>(digits) - number.size(), '0');
-    }
-
-    return number + ".wav";
+    return spp::ClipName(clip, count) + ".wav";
 }
 
 // The output folder of `input`: --output, or the folder `name` beside the input.
@@ -270,29 +258,134 @@ Pack ReadPack(const fs::path& path)
     return pack;
 }
 
+std::map<std::string, fs::path> FindScripts(const fs::path& folder)
+{
+    std::map<std::string, fs::path> scripts;
+    std::error_code error;
+    for (const fs::path& file : FilesWithExtension<fs::recursive_directory_iterator>(folder, ".dbin2", error))
+    {
+        if (Name(file).starts_with('.'))
+        {
+            continue;
+        }
+
+        std::string path;
+        for (const fs::path& part : file.lexically_relative(folder))
+        {
+            path += (path.empty() ? "" : "/") + xsflib::Utf8(part);
+        }
+
+        scripts.emplace(std::move(path), file);
+    }
+
+    if (error)
+    {
+        throw std::runtime_error("can't read the folder " + xsflib::Utf8(folder));
+    }
+
+    if (scripts.empty())
+    {
+        throw std::runtime_error("no script (.dbin2) in " + xsflib::Utf8(folder));
+    }
+
+    return scripts;
+}
+
 fs::path ExportFolder(const fs::path& pack, const Options& options)
 {
     return OutputFolder(pack, xsflib::Utf8(pack.stem()) + std::string(kExportSuffix), options);
 }
+
+namespace
+{
+
+// The scripts of --scripts for the export of `pack`, or none without it. Throws std::runtime_error for a DS pack, and
+// when FindScripts does.
+std::map<std::string, fs::path> ScriptsOf(const Pack& pack, const Options& options)
+{
+    if (options.scripts.empty())
+    {
+        return {};
+    }
+
+    if (!pack.files.settings)
+    {
+        throw std::runtime_error("--scripts reads the scripts of New Love Plus+. This is a DS pack.");
+    }
+
+    return FindScripts(options.scripts);
+}
+
+// Reads `scripts` and writes the list of the clips of `pack` into `folder`, as part of the export of `path`. Removes
+// the list of an earlier export first, and writes none when a script can't be read: a clip without a line in the list
+// is one that no line plays. Reports each script that fails, and a list that can't be written, as an error of `path`
+// (Errors). Returns whether the list was written.
+bool WriteClipList(const fs::path& path, const Pack& pack, const std::map<std::string, fs::path>& scripts,
+                   const fs::path& folder)
+{
+    const fs::path file = folder / kClipListName;
+    std::error_code error;
+    if (fs::remove(file, error); error)
+    {
+        std::fprintf(stderr, "error: %s: can't write %s\n", Name(path).c_str(), xsflib::Utf8(file).c_str());
+        return false;
+    }
+
+    Errors errors(path);
+    std::vector<script::Script> read;
+    for (const auto& [name, script_file] : scripts)
+    {
+        try
+        {
+            read.push_back({.path = name, .lines = script::ReadLines(ReadWhole(script_file))});
+        }
+        catch (const std::runtime_error& e)
+        {
+            errors.Add(name, e.what());
+        }
+    }
+
+    if (errors.Finish() > 0)
+    {
+        std::fprintf(stderr, "error: %s: %s not written\n", Name(path).c_str(), kClipListName);
+        return false;
+    }
+
+    const std::size_t count = pack.index.clips.size();
+    const script::ClipList list = script::ListClips(read, count);
+    if (const std::optional<std::string> message =
+            xsflib::WriteFile(file, std::vector<uint8_t>(list.text.begin(), list.text.end())))
+    {
+        std::fprintf(stderr, "error: %s: %s\n", Name(path).c_str(), message->c_str());
+        return false;
+    }
+
+    std::printf("%s: %zu of %zu clips have a line in %zu script%s\n", kClipListName, list.clips_with_line, count,
+                read.size(), read.size() == 1 ? "" : "s");
+
+    return true;
+}
+
+} // namespace
 
 int ExportPack(const fs::path& path, const Options& options)
 {
     const Clock::time_point start = Clock::now();
     const Pack pack = ReadPack(path);
     const std::vector<spp::Clip>& clips = pack.index.clips;
+    const std::map<std::string, fs::path> scripts = ScriptsOf(pack, options);
     const fs::path folder = ExportFolder(path, options);
     MakeFolder(folder);
     std::printf("%s: %zu clips -> %s\n", Name(path).c_str(), clips.size(), xsflib::Utf8(folder).c_str());
     std::fflush(stdout);
 
-    const int digits = NumberDigits(clips.size());
     Errors errors(path);
     const auto export_clip = [&](std::size_t clip)
     {
         try
         {
             const std::vector<int16_t> samples = spp::DecodeClip(spp::ClipBytes(pack.bytes, clips[clip]), pack.form);
-            Write(folder / ClipFileName(clip, digits), xsflib::WavFile(samples, 1, pack.form.wav_rate));
+            Write(folder / ClipFileName(clip, clips.size()), xsflib::WavFile(samples, 1, pack.form.wav_rate));
         }
         catch (const std::exception& e)
         {
@@ -302,9 +395,10 @@ int ExportPack(const fs::path& path, const Options& options)
     xsflib::cli::RunParallel(clips.size(), options.threads, export_clip);
 
     const std::size_t failed = errors.Finish();
+    const bool listed = scripts.empty() || WriteClipList(path, pack, scripts, folder);
     std::printf("done: %zu exported, %zu failed, %.1f s\n", clips.size() - failed, failed, xsflib::SecondsSince(start));
 
-    return failed > 0 ? 1 : 0;
+    return failed > 0 || !listed ? 1 : 0;
 }
 
 namespace
@@ -584,7 +678,7 @@ ImportInputs ReadImportInputs(const fs::path& folder, const Options& options)
     if (files.empty())
     {
         throw std::runtime_error("no WAV file here has a clip number as its name, such as " +
-                                 ClipFileName(0, NumberDigits(clip_count)));
+                                 ClipFileName(0, clip_count));
     }
 
     inputs.files.assign(files.begin(), files.end());

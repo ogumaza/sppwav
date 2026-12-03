@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "xsflib/binary.h"
@@ -141,6 +142,9 @@ std::vector<Clip> LayOutClips(std::span<const uint32_t> lengths, const Form& for
 // a form with an end mark, the end mark must be the pack's size and 0, and no clip may run past the end of the pack. In
 // a form without one, the highest end of the clips must be the pack's size.
 Index ReadIndex(std::span<const uint8_t> index, uint64_t pack_size, const Form& form);
+
+// The name of clip `clip` of a pack of `count` clips: its number, with the digits of the highest number.
+std::string ClipName(std::size_t clip, std::size_t count);
 
 // The bytes of `clip` in `pack`. Throws xsflib::FormatError if the clip runs past the end of the pack.
 std::span<const uint8_t> ClipBytes(std::span<const uint8_t> pack, const Clip& clip);

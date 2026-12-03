@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.20)
 # sppwav --version reports this version. The file properties of the Windows program and the Info.plist of the macOS app
 # show it too.
-project(sppwav VERSION 0.2.0 LANGUAGES CXX)
+project(sppwav VERSION 0.3.0 LANGUAGES CXX)
 
 # xsflib contains the common code (bytes, files, WAV files, the tests' checks) and the CMake helpers. Its
 # XsflibProject.cmake sets the C++ standard, a release build by default, the static C runtime and the compiler options
@@ -23,10 +23,14 @@ target_link_libraries(sppwav_g7221 PUBLIC xsflib::common)
 xsflib_add_project_library(sppwav spp src/spp/lip_sync.cpp src/spp/pack.cpp)
 target_link_libraries(sppwav_spp PUBLIC sppwav::g7221 xsflib::common)
 
+# The scripts of New Love Plus+: the lines that play clips, and the list of the clips with their lines.
+xsflib_add_project_library(sppwav script src/script/clip_list.cpp src/script/lines.cpp)
+target_link_libraries(sppwav_script PUBLIC xsflib::common PRIVATE sppwav::spp)
+
 # The export of a pack to WAV files and the import of WAV files back (src/tool.h). The program and its tests link it.
 add_library(sppwav_tool STATIC src/tool.cpp)
 target_include_directories(sppwav_tool PUBLIC src)
-target_link_libraries(sppwav_tool PUBLIC sppwav::spp xsflib::common)
+target_link_libraries(sppwav_tool PUBLIC sppwav::spp sppwav::script xsflib::common)
 xsflib_set_flags(sppwav_tool)
 
 add_executable(sppwav src/main.cpp)
@@ -48,6 +52,7 @@ include(CTest)
 if (BUILD_TESTING)
     xsflib_add_project_test(sppwav g7221 sppwav::g7221)
     xsflib_add_project_test(sppwav encoder sppwav::g7221)
+    xsflib_add_project_test(sppwav script sppwav::script)
     xsflib_add_project_test(sppwav spp sppwav::spp)
     xsflib_add_project_test(sppwav tool sppwav_tool)
     xsflib_add_version_test(sppwav VERSION ${PROJECT_VERSION})
@@ -112,6 +117,15 @@ if (BUILD_TESTING)
     sppwav_add_refused_test(output_two_inputs "--output names one output folder"
                             -o ${cli}/out ${cli}/Voice.spp ${cli}/Voice_sppwav)
 
+    # The export with --scripts, and with scripts of which one can't be read.
+    add_test(NAME sppwav_cli_scripts
+             COMMAND sppwav --scripts ${cli}/scripts --output ${cli}/out_scripts ${cli}/Voice.spp)
+    set(listed "clips\\.tsv: 2 of 3 clips have a line in 2 scripts\r?\ndone: 3 exported, 0 failed")
+    set_tests_properties(sppwav_cli_scripts PROPERTIES PASS_REGULAR_EXPRESSION "${listed}")
+    set(bad_script "bad\\.dbin2: not a script of New Love Plus\\+: DBN2 is missing")
+    sppwav_add_refused_test(broken_scripts "${bad_script}\r?\nerror: Voice\\.spp: clips\\.tsv not written"
+                            --scripts ${cli}/broken_scripts --output ${cli}/out_broken_scripts ${cli}/Voice.spp)
+
     # A 16-bit mono WAV file at 32,000 Hz gets the advice for a file of sppwav 0.1.0 in an import into a 3DS pack. The
     # advice is left out for a file with another fault, and for a DS pack: 0.1.0 read no DS pack. The folder also has
     # a file whose name starts with a dot. That file gets no note. An import that fails names no output folder.
@@ -151,6 +165,7 @@ if (BUILD_TESTING)
                          sppwav_cli_old_rate_ds_status sppwav_cli_old_rate_stereo sppwav_cli_old_rate_stereo_status
                          sppwav_cli_many_errors sppwav_cli_many_errors_status sppwav_cli_many_errors_count
                          sppwav_cli_twenty_errors sppwav_cli_blank_lines sppwav_cli_blank_lines_status
+                         sppwav_cli_scripts sppwav_cli_broken_scripts sppwav_cli_broken_scripts_status
                          PROPERTIES FIXTURES_REQUIRED sppwav_cli_files)
 
     set(cli_utf8 "${CMAKE_CURRENT_BINARY_DIR}/cli 声")

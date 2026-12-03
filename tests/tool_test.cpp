@@ -6,8 +6,8 @@
 //
 //     sppwav_tool_test                   runs the tests
 //     sppwav_tool_test --write <folder>  empties <folder> and writes the files of the sppwav_cli tests into it: the
-//                                        small packs, two packs whose clips aren't whole frames, and folders of
-//                                        WAV files that the import refuses
+//                                        small packs, two packs whose clips aren't whole frames, folders of WAV
+//                                        files that the import refuses, and folders of scripts
 
 #include "tool.h"
 
@@ -33,6 +33,7 @@
 #include "xsflib/wav.h"
 
 #include "pack_files.h"
+#include "script_files.h"
 #include "sppwav/g7221/encoder.h"
 #include "sppwav/spp/lip_sync.h"
 #include "sppwav/spp/pack.h"
@@ -110,6 +111,30 @@ void WriteSmallPack(const fs::path& folder)
         !xsflib::WriteFile(folder / "voice.bin", sppwav::spp::WriteIndex({.clips = clips}, pack.size(), form)));
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "Voice.dpb", sppwav::testing::SettingsFile()));
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "Voice.lip", sppwav::testing::LipSyncFile(lengths)));
+}
+
+// Writes two folders of scripts for the small pack into `folder`. `scripts` has a/one.dbin2 and TWO.DBIN2, whose lines
+// play the clips 0 and 2, a file of another kind, and ._one.dbin2, a file of the kind that macOS keeps beside a file on
+// a drive without extended attributes. `broken_scripts` has the first of them and a file that isn't a script.
+void WriteScripts(const fs::path& folder)
+{
+    using sppwav::testing::ScriptBlock;
+    using sppwav::testing::ScriptFile;
+    const std::vector<uint8_t> one = ScriptFile({ScriptBlock(
+        {{.parts = {0x4000, 0x0001}, .voices = {{2, 0}, {0, 100}}}, {.parts = {2}, .voices = {{2, 0}, {3, 0}}}},
+        {"Voice", "Both", "Last"})});
+    const std::vector<uint8_t> two = ScriptFile({ScriptBlock({{.parts = {0}, .voices = {{0, 0}}}}, {"Two\nrows"})});
+    const fs::path scripts = folder / "scripts";
+    const fs::path broken = folder / "broken_scripts";
+
+    fs::create_directories(scripts / "a");
+    fs::create_directories(broken);
+    XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "a" / "one.dbin2", one));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "a" / "one.sbin2", std::vector<uint8_t>(16)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "a" / "._one.dbin2", std::vector<uint8_t>(82)));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "TWO.DBIN2", two));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(broken / "one.dbin2", one));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(broken / "bad.dbin2", std::vector<uint8_t>(16)));
 }
 
 sppwav::tool::Options Options()
@@ -620,6 +645,89 @@ void TestLipSyncSearch()
     XSFLIB_CHECK(sppwav::tool::ImportFolder(lip_sync / "Voice_sppwav", Options()) == 0);
 }
 
+// --scripts writes the list of the clips into the folder of the export, with the scripts in the order of their paths.
+// An import of the folder ignores the list, and an export without --scripts writes none.
+void TestClipList()
+{
+    const xsflib::testing::TempFolder temp("sppwav_clip_list");
+    WriteSmallPack(temp.Path());
+    WriteScripts(temp.Path());
+    sppwav::tool::Options with_scripts = Options();
+    const fs::path wavs = temp.Path() / "Voice_sppwav";
+
+    for (const fs::path& scripts : {temp.Path() / "scripts", temp.Path() / "scripts" / ""})
+    {
+        fs::remove_all(wavs);
+        with_scripts.scripts = scripts;
+
+        const int exported = sppwav::tool::ExportPack(temp.Path() / "Voice.spp", with_scripts);
+
+        XSFLIB_REQUIRE(exported == 0);
+        const std::vector<uint8_t> list = ReadTestFile(wavs / "clips.tsv");
+        XSFLIB_CHECK(std::string(list.begin(), list.end()) ==
+                     "clip\tscript\tline\ttext\n"
+                     "0\tTWO.DBIN2\t0\tTwo\\nrows\n"
+                     "0\ta/one.dbin2\t0\tBoth\n"
+                     "1\t\t\t\n"
+                     "2\ta/one.dbin2\t0\tBoth\n"
+                     "2\ta/one.dbin2\t1\tLast\n");
+    }
+
+    with_scripts.scripts = temp.Path() / "missing";
+    XSFLIB_CHECK(sppwav::tool::ImportFolder(wavs, with_scripts) == 0);
+    XSFLIB_CHECK(ReadTestFile(temp.Path() / "Voice_sppwav_pack" / "Voice.spp") ==
+                 ReadTestFile(temp.Path() / "Voice.spp"));
+    XSFLIB_CHECK(!fs::exists(temp.Path() / "Voice_sppwav_pack" / "clips.tsv"));
+
+    // An export without --scripts writes no list. It keeps the list of an earlier export.
+    const std::vector<uint8_t> list = ReadTestFile(wavs / "clips.tsv");
+    XSFLIB_CHECK(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", Options()) == 0);
+    XSFLIB_CHECK(ReadTestFile(wavs / "clips.tsv") == list);
+    fs::remove_all(wavs);
+    XSFLIB_CHECK(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", Options()) == 0);
+    XSFLIB_CHECK(fs::exists(wavs / "2.wav") && !fs::exists(wavs / "clips.tsv"));
+}
+
+// A script that can't be read: the clips are exported, the list isn't written, the list of an earlier export is removed
+// and the export fails. A list that can't be written fails the export too, after the clips. A DS pack, a folder that
+// isn't there and a folder without scripts stop the export before it writes anything.
+void TestRefusedScripts()
+{
+    const xsflib::testing::TempFolder temp("sppwav_refused_scripts");
+    WriteSmallPack(temp.Path());
+    WriteSmallDsPack(temp.Path());
+    WriteScripts(temp.Path());
+    sppwav::tool::Options with_scripts = Options();
+    const fs::path wavs = temp.Path() / "Voice_sppwav";
+    const auto export_error = [&](const char* pack)
+    {
+        return xsflib::testing::ErrorOf<std::runtime_error>(
+            [&] { sppwav::tool::ExportPack(temp.Path() / pack, with_scripts); });
+    };
+
+    with_scripts.scripts = temp.Path() / "missing";
+    XSFLIB_CHECK(export_error("Voice.spp") == "can't read the folder " + xsflib::Utf8(with_scripts.scripts));
+    with_scripts.scripts = temp.Path() / "scripts" / "a" / "none";
+    fs::create_directories(with_scripts.scripts);
+    XSFLIB_CHECK(export_error("Voice.spp") == "no script (.dbin2) in " + xsflib::Utf8(with_scripts.scripts));
+    with_scripts.scripts = temp.Path() / "scripts";
+    XSFLIB_CHECK(export_error("DsVoice.spp") == "--scripts reads the scripts of New Love Plus+. This is a DS pack.");
+    XSFLIB_CHECK(!fs::exists(wavs) && !fs::exists(temp.Path() / "DsVoice_sppwav"));
+
+    XSFLIB_REQUIRE(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", with_scripts) == 0);
+    XSFLIB_REQUIRE(fs::exists(wavs / "clips.tsv"));
+    fs::remove(wavs / "2.wav");
+    with_scripts.scripts = temp.Path() / "broken_scripts";
+    XSFLIB_CHECK(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", with_scripts) == 1);
+    XSFLIB_CHECK(fs::exists(wavs / "2.wav") && !fs::exists(wavs / "clips.tsv"));
+
+    fs::create_directories(wavs / "clips.tsv" / "folder");
+    fs::remove(wavs / "2.wav");
+    with_scripts.scripts = temp.Path() / "scripts";
+    XSFLIB_CHECK(sppwav::tool::ExportPack(temp.Path() / "Voice.spp", with_scripts) == 1);
+    XSFLIB_CHECK(fs::exists(wavs / "2.wav") && fs::exists(wavs / "clips.tsv" / "folder"));
+}
+
 // The names of an export have the digits of the highest clip number: 00.wav to 10.wav for a pack of 11 clips.
 void TestNumberDigits()
 {
@@ -679,6 +787,7 @@ int main(int argc, char** argv)
             WriteBrokenPack(*folder, "Broken", 24);
             WriteBrokenPack(*folder, "Broken20", 20);
             WriteOldRateFolders(*folder);
+            WriteScripts(*folder);
         };
 
         return xsflib::testing::RunTest("tool --write", write);
@@ -697,6 +806,8 @@ int main(int argc, char** argv)
                                         TestOutputs();
                                         TestPackOption();
                                         TestLipSyncSearch();
+                                        TestClipList();
+                                        TestRefusedScripts();
                                         TestNumberDigits();
                                         TestExportFailure();
                                     });

@@ -7,7 +7,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "sppwav/spp/pack.h"
@@ -17,10 +19,11 @@ namespace sppwav::tool
 
 struct Options
 {
-    std::filesystem::path output; // --output: the output folder, or empty for the folder beside the input
-    std::filesystem::path pack;   // --pack: the pack that a folder imports into, or empty for the one beside it
-    std::filesystem::path lip;    // --lip: the lip-sync file of a 3DS pack, or empty to look for it
-    unsigned threads = 1;         // --jobs
+    std::filesystem::path output;  // --output: the output folder, or empty for the folder beside the input
+    std::filesystem::path pack;    // --pack: the pack that a folder imports into, or empty for the one beside it
+    std::filesystem::path lip;     // --lip: the lip-sync file of a 3DS pack, or empty to look for it
+    std::filesystem::path scripts; // --scripts: the folder of New Love Plus+'s scripts for the list of clips, or empty
+    unsigned threads = 1;          // --jobs
 };
 
 // The files of a voice pack. A pack of the DS form has no settings file.
@@ -49,14 +52,23 @@ struct Pack
 // when the pack isn't of the mode that sppwav supports. The message doesn't name the pack.
 Pack ReadPack(const std::filesystem::path& path);
 
+// The script data files (.dbin2) in `folder` and in the folders below it, in any case of ASCII letters, by their paths
+// below `folder`. The paths have slashes, and they are in the order of their bytes. A file whose name starts with a dot
+// isn't one: on a drive without extended attributes, macOS keeps such a file beside each file. Throws
+// std::runtime_error when the folder can't be read, and when it contains no script.
+std::map<std::string, std::filesystem::path> FindScripts(const std::filesystem::path& folder);
+
 // The folder that ExportPack writes the clips of `pack` to: --output, or `<pack name>_sppwav` beside the pack.
 std::filesystem::path ExportFolder(const std::filesystem::path& pack, const Options& options);
 
 // Writes each clip of `pack` as a WAV file named by its number: 16-bit mono at the rate of the pack's form, the decode
 // of the clip. The numbers have the digits of the highest number. Prints "<pack>: <count> clips -> <folder>" first and
 // "done: ..." last. The macOS app reads the output folder from the first line, and its summary from the last. Prints
-// the errors of the first 20 clips that fail, and the count of the others. Returns 0, or 1 when a clip failed. Throws
-// std::runtime_error when ReadPack does, and when the output folder can't be made.
+// the errors of the first 20 clips that fail, and the count of the others. With --scripts, it then writes clips.tsv
+// into the folder (script::ListClips) in place of the list of an earlier export. When a script can't be read, it
+// removes that list and writes none. Returns 0, or 1 when a clip or a script failed or the list can't be written.
+// Throws std::runtime_error when ReadPack does and when the output folder can't be made. It throws before anything is
+// written when --scripts is given for a DS pack, and when its folder can't be read or contains no script.
 int ExportPack(const std::filesystem::path& pack, const Options& options);
 
 // Imports the WAV files of `folder` named by clip number into the pack. Writes the pack and its index into the output

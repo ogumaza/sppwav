@@ -19,6 +19,9 @@ sppwav [options] <pack.spp | folder> [...]
   --lip FILE        the lip-sync file (.lip) of a 3DS pack, for an import that
                     changes a clip's length (default: the one beside the pack
                     or in SystemData/Lipsync of the game's files)
+  --scripts DIR     export a 3DS pack with clips.tsv, a list of the lines that
+                    play each clip, from New Love Plus+'s scripts (.dbin2) in
+                    DIR and the folders below it
   --jobs N          use N threads, from 1 to 1024 (default: all)
   --version         show the version
   -h, --help        show this help
@@ -36,6 +39,33 @@ Each WAV file is 16-bit mono at 32,728 Hz, and contains exactly what the game's 
 volume. A clip of N frames becomes 640 × N samples, 19.55 ms for each frame. The files are at 32,728 Hz because both
 consoles play the clips at 32,728.5 Hz. The codec's nominal rate is 32,000 Hz. The WAV files use 32 times the disk space
 of the pack of Love Plus+, and about 28 times that of New Love Plus+.
+
+### The list of clips
+
+The packs give their clips numbers, and no names. New Love Plus+ names its clips by these numbers in its scripts, the
+`.dbin2` files of `/script/bin` in the game's RomFS. Copy that folder from your game and name it with `--scripts`:
+
+```
+sppwav --scripts script/bin Siren14Voice.spp
+```
+
+The export then also writes `clips.tsv` beside the WAV files. It's UTF-8 text with tabs between the columns, a first row
+of column names, and one row for each pair of a clip and a line that plays it:
+
+- `clip`: the clip's number, with the digits of its WAV file's name.
+- `script`: the script's path below the folder that `--scripts` names.
+- `line`: the line's place in the script. The first line is number 0.
+- `text`: the line's text as the script has it, without the speaker's name. A tab, a line break, a carriage return and
+  a backslash are written as `\t`, `\n`, `\r` and `\\`.
+
+A clip that several lines play has several rows, in the order of the scripts and the lines. A line that plays several
+clips has a row for each. A clip that no line plays has one row, with the other columns empty.
+
+The file has no byte order mark. To open it in a spreadsheet, import it as UTF-8 with tabs between the columns, no text
+qualifier and every column as text. Otherwise the spreadsheet can drop the leading zeros of `clip` and change a text
+that starts with a quote or `=`.
+
+sppwav only reads the scripts. The import reads only WAV files, and ignores the list.
 
 ## Import
 
@@ -123,6 +153,7 @@ an error too. It starts each clip from a new decoder. Every frame that sppwav's 
 - A damaged clip can decode differently from the game. Where a frame's envelope or its categorization bits run past the
   end of the frame, or a level in a 3DS pack is below the codec's lowest, the game's decoder reads the memory around its
   data. sppwav reads zeros there. sppwav's encoder makes no such frame.
+- `clips.tsv` lists the lines of the scripts, and not whether or when the game shows a line.
 - Only mono packs in the 14 kHz mode are supported, the only kind that the two games have.
 
 ## Building
@@ -157,6 +188,14 @@ presets in `CMakePresets.json` make the same builds: `cmake --preset release`, t
 and `ctest --preset release`.
 
 C++ formatting uses clang-format with the repository's `.clang-format`.
+
+## Credits
+
+- ITU-T Recommendation G.722.1, Annex C, by the International Telecommunication Union
+- [Unicorn](https://www.unicorn-engine.org), by Nguyen Anh Quynh and Dang Hoang Vu (reference only, no code used)
+- [Azahar](https://azahar-emu.org), by the Azahar contributors (reference only, no code used)
+
+The credits for the code that sppwav builds on are in the README of xsflib.
 
 ## Licence
 
