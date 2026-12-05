@@ -7,11 +7,15 @@ back into the pack. Two games keep their speech in such a pack, `Siren14Voice.sp
 - **New Love Plus+ (Nintendo 3DS).** The pack is three files: the pack itself (`.spp`), its index (`.bin`) and its
   settings (`.dpb`). The game reads the length of each clip from a lip-sync file (`.lip`).
 
+For New Love Plus+, sppwav also lists the line of the game's scripts that plays each clip, with its text. The text of a
+voiced line is the caption that the game shows with the clip. You can change that text in the list and import it into a
+copy of the scripts.
+
 Drop a pack onto `sppwav.exe` on Windows or `Sppwav.app` on macOS to export it. Drop the folder of WAV files onto it to
 import them. The output is written to a folder beside each input. From a terminal:
 
 ```
-sppwav [options] <pack.spp | folder> [...]
+sppwav [options] <pack.spp | folder | clips.tsv> [...]
 
   -o, --output DIR  write to DIR (one input only)
   --pack FILE       import into a copy of the pack FILE, not of the one that
@@ -19,9 +23,10 @@ sppwav [options] <pack.spp | folder> [...]
   --lip FILE        the lip-sync file (.lip) of a 3DS pack, for an import that
                     changes a clip's length (default: the one beside the pack
                     or in SystemData/Lipsync of the game's files)
-  --scripts DIR     export a 3DS pack with clips.tsv, a list of the lines that
-                    play each clip, from New Love Plus+'s scripts (.dbin2) in
-                    DIR and the folders below it
+  --scripts DIR     New Love Plus+'s scripts (.dbin2) in DIR and the folders
+                    below it. With a 3DS pack, export clips.tsv, a list of
+                    the lines that play each clip. With clips.tsv, import
+                    its text into a copy of the scripts
   --jobs N          use N threads, from 1 to 1024 (default: all)
   --version         show the version
   -h, --help        show this help
@@ -65,7 +70,8 @@ The file has no byte order mark. To open it in a spreadsheet, import it as UTF-8
 qualifier and every column as text. Otherwise the spreadsheet can drop the leading zeros of `clip` and change a text
 that starts with a quote or `=`.
 
-sppwav only reads the scripts. The import reads only WAV files, and ignores the list.
+The import of a folder reads only WAV files. To change the text of a line, edit the list and import the list itself
+([The text of the lines](#the-text-of-the-lines)).
 
 ## Import
 
@@ -117,6 +123,40 @@ In New Love Plus+ (Nintendo 3DS):
   mouth shapes of the clip stay as they were. Such an import requires the lip-sync file: name it with `--lip` if sppwav
   doesn't find it.
 
+## The text of the lines
+
+Edit the `text` column of `clips.tsv` in a text editor or a spreadsheet, then import the list with the same `--scripts`
+folder:
+
+```
+sppwav --scripts script/bin Siren14Voice_sppwav/clips.tsv
+```
+
+sppwav writes each script that has a changed line into the folder `<list name>_scripts` beside the list, at the same
+path below it as in the `--scripts` folder. `--output` names another folder, but not the `--scripts` folder or a folder
+inside it: a later export would read the scripts written there as the game's. Replace the game's files with the new
+scripts, at `/script/bin` in the RomFS. sppwav never changes the files it reads.
+
+- Only the `text` column is imported. A row whose text is the same as the script's changes nothing, so a list that
+  you didn't edit imports nothing. The list may contain only the rows that changed, with the first row of column names.
+- `clip`, `script` and `line` say which line a row changes, and you can't change them. A row whose line doesn't play
+  its clip is refused.
+- A line that plays several clips has a row for each. Change one of them, or give them all the same new text.
+- Write a tab, a line break, a carriage return and a backslash as `\t`, `\n`, `\r` and `\\`, as the export does. A
+  backslash before any other character is refused.
+- Excel wraps a text that contains a quote in quotes and doubles the quotes inside it, and sppwav ignores that on rows
+  you didn't change but imports a changed row exactly as written.
+- A line's text can have at most 510 bytes in UTF-8. A Japanese character uses 3 bytes, so that's 170 characters.
+  sppwav refuses a longer text. The game would show none of it.
+- The game reads the lines of a script in blocks of at most 16,352 bytes. A text that grows its block past that is
+  refused, and the message names the lines of the block. Shorten a text of one of those lines.
+- The speaker's name and the other lines stay as they are. Lines that share their text with the changed line keep it.
+- sppwav refuses a row that doesn't fit the scripts and writes nothing. It prints the first 20 errors, each with its
+  row as a spreadsheet counts rows, and the count of the rest.
+
+The list reaches only the lines that play a clip of the pack. It has none of the lines without a voice, none of the
+voiced lines whose clips the game plays through other code, and none of the speakers' names.
+
 ## Drag and drop
 
 - **Windows:** drop packs or folders onto `sppwav.exe`. The console shows the results and waits for Enter before
@@ -154,6 +194,8 @@ an error too. It starts each clip from a new decoder. Every frame that sppwav's 
   end of the frame, or a level in a 3DS pack is below the codec's lowest, the game's decoder reads the memory around its
   data. sppwav reads zeros there. sppwav's encoder makes no such frame.
 - `clips.tsv` lists the lines of the scripts, and not whether or when the game shows a line.
+- sppwav doesn't check that the game's font has the characters of a new text, or where the message window breaks a
+  long line. Check a changed text in the game.
 - Only mono packs in the 14 kHz mode are supported, the only kind that the two games have.
 
 ## Building

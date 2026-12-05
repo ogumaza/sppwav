@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// The work of the command line: the export of a voice pack to a folder of WAV files, and the import of such a folder
-// back into the pack.
+// The work of the command line: the export of a voice pack to a folder of WAV files, the import of such a folder back
+// into the pack, and the import of the text of a list of clips into New Love Plus+'s scripts.
 
 #pragma once
 
@@ -24,6 +24,7 @@ struct Options
     std::filesystem::path lip;     // --lip: the lip-sync file of a 3DS pack, or empty to look for it
     std::filesystem::path scripts; // --scripts: the folder of New Love Plus+'s scripts for the list of clips, or empty
     unsigned threads = 1;          // --jobs
+    std::vector<std::filesystem::path> lists; // the lists of clips (.tsv) among the inputs of the run
 };
 
 // The files of a voice pack. A pack of the DS form has no settings file.
@@ -58,6 +59,9 @@ Pack ReadPack(const std::filesystem::path& path);
 // std::runtime_error when the folder can't be read, and when it contains no script.
 std::map<std::string, std::filesystem::path> FindScripts(const std::filesystem::path& folder);
 
+// Whether `path` names a list of clips: a file with the extension .tsv, in any case of ASCII letters.
+bool IsList(const std::filesystem::path& path);
+
 // The folder that ExportPack writes the clips of `pack` to: --output, or `<pack name>_sppwav` beside the pack.
 std::filesystem::path ExportFolder(const std::filesystem::path& pack, const Options& options);
 
@@ -75,11 +79,12 @@ int ExportPack(const std::filesystem::path& pack, const Options& options);
 // folder under the names of the files read. For a 3DS pack, it writes the settings too, and the pack's lip-sync file
 // when it found one. A WAV file equal to the decode of its clip keeps the clip's bytes. Another WAV file is coded, and
 // its new length is written to the index and to the lip-sync file of a 3DS pack. Every other clip stays as it is.
-// Prints "<folder>: reading <count> WAV files for <pack>" first. Once the files are written, it prints "<folder>:
-// <count> clips -> <output folder>" and "done: ...", the two lines of ExportPack. When a WAV file fails, it writes
-// nothing, and the line with the output folder isn't printed. It prints the errors of the first 20 files that fail, and
-// the count of the others. Returns 0, or 1 when a WAV file failed. Throws std::runtime_error, with nothing written, for
-// what stops the import as a whole:
+// Prints a note first when the folder contains clips.tsv and the run doesn't name it (Options::lists): the folder
+// import doesn't read the list. Then it prints "<folder>: reading <count> WAV files for <pack>". Once the files are
+// written, it prints "<folder>: <count> clips -> <output folder>" and "done: ...", the two lines of ExportPack. When a
+// WAV file fails, it writes nothing, and the line with the output folder isn't printed. It prints the errors of the
+// first 20 files that fail, and the count of the others. Returns 0, or 1 when a WAV file failed. Throws
+// std::runtime_error, with nothing written, for what stops the import as a whole:
 // - the pack isn't found, or ReadPack throws;
 // - the folder can't be read, or it contains no WAV file of a clip;
 // - a WAV file names a clip that the pack doesn't have, or two WAV files name one clip;
@@ -89,5 +94,18 @@ int ExportPack(const std::filesystem::path& pack, const Options& options);
 // - the new pack doesn't fit the offsets of its index.
 // It also throws when the output folder can't be made or a file can't be written.
 int ImportFolder(const std::filesystem::path& folder, const Options& options);
+
+// Imports the text of the rows of the list of clips `list` into a copy of the scripts of --scripts
+// (script::ReadClipList, script::TextsOfRows and script::SetTexts). Writes each script with a changed line into the
+// output folder, --output or `<list name>_scripts` beside the list, at its path below the folder of the scripts. A
+// script with no changed line isn't written. Prints "<list>: reading <count> rows for the scripts in <folder>" first.
+// Once the files are written, it prints "<list>: <count> lines in <count> scripts -> <output folder>" and "done: ...".
+// Prints a note when the output folder has other scripts. They stay as they are. When no line changes, it says so and
+// writes nothing. When a row or a script fails, it writes nothing: it prints the errors of the first 20 and the count
+// of the others, and returns 1. Returns 0 otherwise. Throws std::runtime_error, with nothing written, without
+// --scripts, when the output folder is the folder of the scripts or inside it, when the list can't be read or isn't a
+// list of clips, and when FindScripts throws. It also throws when the output folder can't be made or a file can't be
+// written.
+int ImportList(const std::filesystem::path& list, const Options& options);
 
 } // namespace sppwav::tool

@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,7 @@
 #include "xsflib/wav.h"
 
 #include "sppwav/script/clip_list.h"
+#include "sppwav/script/file.h"
 #include "sppwav/script/lines.h"
 #include "sppwav/spp/lip_sync.h"
 #include "sppwav/spp/pack.h"
@@ -50,6 +52,9 @@ constexpr std::string_view kImportSuffix = "_pack";
 
 // The list of clips in the folder of an export with --scripts.
 constexpr const char* kClipListName = "clips.tsv";
+
+// The folder of the scripts that a list imports into is the list's name with this after it, beside the list.
+constexpr std::string_view kListSuffix = "_scripts";
 
 std::string Name(const fs::path& path)
 {
@@ -161,10 +166,16 @@ public:
     // Records the error `message` of `item`, a clip or a file of the input.
     void Add(const std::string& item, const std::string& message)
     {
+        Add(item + ": " + message);
+    }
+
+    // Records the error `message` of the input. The message names what failed.
+    void Add(const std::string& message)
+    {
         const std::lock_guard lock(mutex_);
         if (count_++ < kPrintedErrors)
         {
-            std::fprintf(stderr, "error: %s: %s: %s\n", input_.c_str(), item.c_str(), message.c_str());
+            std::fprintf(stderr, "error: %s: %s\n", input_.c_str(), message.c_str());
         }
     }
 
@@ -289,6 +300,11 @@ std::map<std::string, fs::path> FindScripts(const fs::path& folder)
     }
 
     return scripts;
+}
+
+bool IsList(const fs::path& path)
+{
+    return Extension(path) == ".tsv";
 }
 
 fs::path ExportFolder(const fs::path& pack, const Options& options)
@@ -820,12 +836,36 @@ std::size_t WriteNewPack(ImportInputs& inputs, const std::vector<spp::ImportedCl
     return encoded;
 }
 
+// Prints a note when `folder` contains the list of an export and the run doesn't import it: a user may expect the
+// import of the folder to read it.
+void NoteListBeside(const fs::path& folder, const Options& options)
+{
+    const fs::path list = folder / kClipListName;
+    std::error_code error;
+    if (!fs::is_regular_file(list, error))
+    {
+        return;
+    }
+
+    for (const fs::path& named : options.lists)
+    {
+        if (fs::equivalent(named, list, error))
+        {
+            return;
+        }
+    }
+
+    std::printf("note: %s isn't imported with the folder. To import its text, give %s itself, with --scripts.\n",
+                kClipListName, kClipListName);
+}
+
 } // namespace
 
 int ImportFolder(const fs::path& folder, const Options& options)
 {
     const Clock::time_point start = Clock::now();
     ImportInputs inputs = ReadImportInputs(folder, options);
+    NoteListBeside(folder, options);
     const std::size_t count = inputs.files.size();
     std::printf("%s: reading %zu WAV file%s for %s\n", Name(folder).c_str(), count, count == 1 ? "" : "s",
                 Name(inputs.pack.files.pack).c_str());
@@ -842,6 +882,186 @@ int ImportFolder(const fs::path& folder, const Options& options)
     const std::size_t encoded = WriteNewPack(inputs, imported.clips);
     std::printf("%s: %zu clips -> %s\n", Name(folder).c_str(), count, xsflib::Utf8(inputs.output).c_str());
     std::printf("done: %zu encoded, %zu kept, 0 failed, %.1f s\n", encoded, count - encoded,
+                xsflib::SecondsSince(start));
+
+    return 0;
+}
+
+namespace
+{
+
+// Throws std::runtime_error when `output` is the folder `scripts` or a folder inside it.
+void CheckOutputOutsideScripts(const fs::path& output, const fs::path& scripts)
+{
+    std::error_code error;
+    const fs::path folder = fs::weakly_canonical(fs::absolute(scripts), error);
+    for (fs::path at = fs::weakly_canonical(fs::absolute(output), error); !at.empty(); at = at.parent_path())
+    {
+        if (fs::equivalent(at, folder, error))
+        {
+            throw std::runtime_error("the output folder " + xsflib::Utf8(output) +
+                                     " is in the folder of the scripts. A later export would read the scripts written "
+                                     "there as the game's. Choose another folder.");
+        }
+
+        if (at == at.parent_path())
+        {
+            break;
+        }
+    }
+}
+
+// The scripts that `rows` name, read from the files of `found` by their paths. A script that `found` doesn't have isn't
+// read: TextsOfRows reports it. Reports each script that can't be read to `errors`, and removes the rows of those
+// scripts from `rows`.
+std::map<std::string, script::ScriptFile> ReadNamedScripts(std::vector<script::ClipRow>& rows,
+                                                           const std::map<std::string, fs::path>& found, Errors& errors)
+{
+    std::set<std::string> named;
+    for (const script::ClipRow& row : rows)
+    {
+        named.insert(row.script);
+    }
+
+    std::map<std::string, script::ScriptFile> scripts;
+    for (const std::string& name : named)
+    {
+        const auto file = found.find(name);
+        if (file == found.end())
+        {
+            continue;
+        }
+
+        try
+        {
+            scripts.emplace(name, script::ReadScript(ReadWhole(file->second)));
+        }
+        catch (const std::runtime_error& e)
+        {
+            errors.Add(name, e.what());
+            std::erase_if(rows, [&name](const script::ClipRow& row) { return row.script == name; });
+        }
+    }
+
+    return scripts;
+}
+
+// The bytes of each script of `scripts` with the texts of `texts`, by the script's path. Reports each script that
+// fails to `errors`.
+std::map<std::string, std::vector<uint8_t>> ChangedScripts(
+    const std::map<std::string, std::map<std::size_t, std::string>>& texts,
+    const std::map<std::string, script::ScriptFile>& scripts, Errors& errors)
+{
+    std::map<std::string, std::vector<uint8_t>> written;
+    for (const auto& [name, lines] : texts)
+    {
+        try
+        {
+            script::ScriptFile file = scripts.at(name);
+            script::SetTexts(file, lines);
+            written.emplace(name, script::WriteScript(file));
+        }
+        catch (const std::runtime_error& e)
+        {
+            errors.Add(name, e.what());
+        }
+    }
+
+    return written;
+}
+
+// Prints a note when `output` contains scripts that aren't among `written`. They may be a copy of the game's scripts, or
+// the scripts of an earlier import. Either way they stay as they are.
+void NoteOtherScripts(const fs::path& output, const std::map<std::string, std::vector<uint8_t>>& written)
+{
+    std::map<std::string, fs::path> present;
+    try
+    {
+        present = FindScripts(output);
+    }
+    catch (const std::runtime_error&)
+    {
+        return; // no folder yet, or no script in it
+    }
+
+    std::erase_if(present, [&written](const auto& script) { return written.contains(script.first); });
+    if (!present.empty())
+    {
+        std::printf(
+            "note: %s also has %zu script%s that this import doesn't write, such as %s. They stay as they are, with "
+            "any edits of an earlier import.\n",
+            xsflib::Utf8(output).c_str(), present.size(), present.size() == 1 ? "" : "s",
+            present.begin()->first.c_str());
+    }
+}
+
+} // namespace
+
+int ImportList(const fs::path& list, const Options& options)
+{
+    const Clock::time_point start = Clock::now();
+    if (options.scripts.empty())
+    {
+        throw std::runtime_error(
+            "a list imports its text into the scripts of New Love Plus+. Name their folder with "
+            "--scripts.");
+    }
+
+    const fs::path output = OutputFolder(list, xsflib::Utf8(list.stem()) + std::string(kListSuffix), options);
+    CheckOutputOutsideScripts(output, options.scripts);
+    const std::vector<uint8_t> bytes = ReadWhole(list);
+    script::ClipRows rows =
+        script::ReadClipList(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    const std::map<std::string, fs::path> found = FindScripts(options.scripts);
+    std::printf("%s: reading %zu rows for the scripts in %s\n", Name(list).c_str(), rows.rows.size(),
+                xsflib::Utf8(options.scripts).c_str());
+    std::fflush(stdout);
+
+    Errors errors(list);
+    for (const std::string& error : rows.errors)
+    {
+        errors.Add(error);
+    }
+
+    const std::map<std::string, script::ScriptFile> scripts = ReadNamedScripts(rows.rows, found, errors);
+    const script::ListTexts texts = script::TextsOfRows(rows.rows, scripts);
+    for (const std::string& error : texts.errors)
+    {
+        errors.Add(error);
+    }
+
+    const std::map<std::string, std::vector<uint8_t>> written = ChangedScripts(texts.texts, scripts, errors);
+    if (const std::size_t failed = errors.Finish(); failed > 0)
+    {
+        std::printf("done: 0 lines changed, %zu failed, nothing written, %.1f s\n", failed,
+                    xsflib::SecondsSince(start));
+        return 1;
+    }
+
+    std::size_t lines = 0;
+    for (const auto& [name, changed] : texts.texts)
+    {
+        lines += changed.size();
+    }
+
+    if (written.empty())
+    {
+        std::printf("%s: no line differs from the scripts. Nothing written.\n", Name(list).c_str());
+        std::printf("done: 0 lines changed, 0 failed, %.1f s\n", xsflib::SecondsSince(start));
+        return 0;
+    }
+
+    NoteOtherScripts(output, written);
+    for (const auto& [name, file] : written)
+    {
+        const fs::path path = output / xsflib::PathFromUtf8(name);
+        MakeFolder(path.parent_path());
+        Write(path, file);
+    }
+
+    std::printf("%s: %zu line%s in %zu script%s -> %s\n", Name(list).c_str(), lines, lines == 1 ? "" : "s",
+                written.size(), written.size() == 1 ? "" : "s", xsflib::Utf8(output).c_str());
+    std::printf("done: %zu line%s changed, 0 failed, %.1f s\n", lines, lines == 1 ? "" : "s",
                 xsflib::SecondsSince(start));
 
     return 0;

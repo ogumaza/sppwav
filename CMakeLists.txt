@@ -3,7 +3,7 @@
 cmake_minimum_required(VERSION 3.20)
 # sppwav --version reports this version. The file properties of the Windows program and the Info.plist of the macOS app
 # show it too.
-project(sppwav VERSION 0.3.0 LANGUAGES CXX)
+project(sppwav VERSION 0.4.0 LANGUAGES CXX)
 
 # xsflib contains the common code (bytes, files, WAV files, the tests' checks) and the CMake helpers. Its
 # XsflibProject.cmake sets the C++ standard, a release build by default, the static C runtime and the compiler options
@@ -23,8 +23,9 @@ target_link_libraries(sppwav_g7221 PUBLIC xsflib::common)
 xsflib_add_project_library(sppwav spp src/spp/lip_sync.cpp src/spp/pack.cpp)
 target_link_libraries(sppwav_spp PUBLIC sppwav::g7221 xsflib::common)
 
-# The scripts of New Love Plus+: the lines that play clips, and the list of the clips with their lines.
-xsflib_add_project_library(sppwav script src/script/clip_list.cpp src/script/lines.cpp)
+# The scripts of New Love Plus+: their files, the lines that play clips, the list of the clips with their lines, and the
+# texts that an edited list sets.
+xsflib_add_project_library(sppwav script src/script/clip_list.cpp src/script/file.cpp src/script/lines.cpp)
 target_link_libraries(sppwav_script PUBLIC xsflib::common PRIVATE sppwav::spp)
 
 # The export of a pack to WAV files and the import of WAV files back (src/tool.h). The program and its tests link it.
@@ -53,6 +54,7 @@ if (BUILD_TESTING)
     xsflib_add_project_test(sppwav g7221 sppwav::g7221)
     xsflib_add_project_test(sppwav encoder sppwav::g7221)
     xsflib_add_project_test(sppwav script sppwav::script)
+    xsflib_add_project_test(sppwav script_file sppwav::script)
     xsflib_add_project_test(sppwav spp sppwav::spp)
     xsflib_add_project_test(sppwav tool sppwav_tool)
     xsflib_add_version_test(sppwav VERSION ${PROJECT_VERSION})
@@ -126,6 +128,45 @@ if (BUILD_TESTING)
     sppwav_add_refused_test(broken_scripts "${bad_script}\r?\nerror: Voice\\.spp: clips\\.tsv not written"
                             --scripts ${cli}/broken_scripts --output ${cli}/out_broken_scripts ${cli}/Voice.spp)
 
+    # The import of a list's text: an edited list writes the one script with a changed line. The script must be the one
+    # that sppwav_tool_test expects. An unchanged list writes nothing, and --output names the folder. A list without
+    # --scripts, an output folder in the folder of the scripts, a first row that isn't the names of the columns and a row
+    # of five columns are refused. The import of a folder that contains clips.tsv says that the list isn't imported.
+    set(lists ${cli}/lists)
+    add_test(NAME sppwav_cli_list COMMAND sppwav --scripts ${cli}/scripts ${lists}/edited.tsv)
+    set_tests_properties(sppwav_cli_list PROPERTIES FIXTURES_SETUP sppwav_cli_list PASS_REGULAR_EXPRESSION
+                         "edited\\.tsv: 1 line in 1 script -> .*edited_scripts\n.*done: 1 line changed, 0 failed")
+    add_test(NAME sppwav_cli_list_compare
+             COMMAND ${CMAKE_COMMAND} -E compare_files ${lists}/expected/a/one.dbin2 ${lists}/edited_scripts/a/one.dbin2)
+    set_tests_properties(sppwav_cli_list_compare PROPERTIES FIXTURES_REQUIRED sppwav_cli_list)
+    add_test(NAME sppwav_cli_list_unchanged COMMAND sppwav --scripts ${cli}/scripts ${lists}/unchanged.tsv)
+    set_tests_properties(sppwav_cli_list_unchanged PROPERTIES PASS_REGULAR_EXPRESSION
+                         "unchanged\\.tsv: no line differs from the scripts\\. Nothing written\\.")
+    add_test(NAME sppwav_cli_list_output
+             COMMAND sppwav --scripts ${cli}/scripts --output ${cli}/out_list ${lists}/edited.tsv)
+    set_tests_properties(sppwav_cli_list_output PROPERTIES PASS_REGULAR_EXPRESSION
+                         "1 line in 1 script -> .*out_list\n")
+    # An import into a copy of the scripts notes the scripts that it doesn't write.
+    add_test(NAME sppwav_cli_list_other_scripts
+             COMMAND sppwav --scripts ${cli}/scripts --output ${lists}/layered ${lists}/edited.tsv)
+    set_tests_properties(sppwav_cli_list_other_scripts PROPERTIES PASS_REGULAR_EXPRESSION
+                         "note: .*layered also has 1 script that this import doesn't write, such as TWO\\.DBIN2\\. They stay as they are, with any edits of an earlier import\\.\n.*1 line in 1 script -> .*layered\n")
+    sppwav_add_refused_test(list_no_scripts
+                            "error: edited\\.tsv: a list imports its text into the scripts of New Love Plus\\+\\. Name"
+                            ${lists}/edited.tsv)
+    sppwav_add_refused_test(list_output_in_scripts "out_list is in the folder of the scripts\\."
+                            --scripts ${cli}/scripts --output ${cli}/scripts/out_list ${lists}/edited.tsv)
+    sppwav_add_refused_test(list_bad_header "error: bad_header\\.tsv: the first row isn't the names of the columns"
+                            --scripts ${cli}/scripts ${lists}/bad_header.tsv)
+    sppwav_add_refused_test(list_bad_row
+                            "error: bad_row\\.tsv: row 2: it has 5 columns, not 4\r?\ndone: 0 lines changed, 1 failed"
+                            --scripts ${cli}/scripts ${lists}/bad_row.tsv)
+    add_test(NAME sppwav_cli_folder_list_note
+             COMMAND sppwav --pack ${cli}/Voice.spp --output ${cli}/out_scripts_pack ${cli}/out_scripts)
+    set_tests_properties(sppwav_cli_folder_list_note PROPERTIES FIXTURES_REQUIRED sppwav_cli_scripts
+                         PASS_REGULAR_EXPRESSION
+                         "note: clips\\.tsv isn't imported with the folder\\. To import its text, give clips\\.tsv itself, with --scripts\\.\n")
+
     # A 16-bit mono WAV file at 32,000 Hz gets the advice for a file of sppwav 0.1.0 in an import into a 3DS pack. The
     # advice is left out for a file with another fault, and for a DS pack: 0.1.0 read no DS pack. The folder also has
     # a file whose name starts with a dot. That file gets no note. An import that fails names no output folder.
@@ -166,7 +207,13 @@ if (BUILD_TESTING)
                          sppwav_cli_many_errors sppwav_cli_many_errors_status sppwav_cli_many_errors_count
                          sppwav_cli_twenty_errors sppwav_cli_blank_lines sppwav_cli_blank_lines_status
                          sppwav_cli_scripts sppwav_cli_broken_scripts sppwav_cli_broken_scripts_status
+                         sppwav_cli_list sppwav_cli_list_unchanged sppwav_cli_list_output sppwav_cli_list_other_scripts
+                         sppwav_cli_list_no_scripts
+                         sppwav_cli_list_no_scripts_status sppwav_cli_list_output_in_scripts
+                         sppwav_cli_list_output_in_scripts_status sppwav_cli_list_bad_header
+                         sppwav_cli_list_bad_header_status sppwav_cli_list_bad_row sppwav_cli_list_bad_row_status
                          PROPERTIES FIXTURES_REQUIRED sppwav_cli_files)
+    set_tests_properties(sppwav_cli_scripts PROPERTIES FIXTURES_SETUP sppwav_cli_scripts)
 
     set(cli_utf8 "${CMAKE_CURRENT_BINARY_DIR}/cli 声")
     add_test(NAME sppwav_cli_utf8_files COMMAND ${CMAKE_COMMAND} -E copy_directory ${cli} ${cli_utf8})

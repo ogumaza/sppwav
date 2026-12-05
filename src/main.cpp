@@ -2,10 +2,11 @@
 
 // sppwav: export the clips of a voice pack (.spp) to WAV files, and import WAV files back into the pack.
 //
-//     sppwav [options] <pack.spp | folder> [...]
+//     sppwav [options] <pack.spp | folder | clips.tsv> [...]
 //
-// A pack exports to a folder beside it. A folder of WAV files imports into a copy of its pack, beside the folder. On
-// Windows, packs and folders can be dropped on the executable. On macOS, they can be dropped on Sppwav.app.
+// A pack exports to a folder beside it. A folder of WAV files imports into a copy of its pack, beside the folder. A
+// list of clips (clips.tsv) imports its text into a copy of New Love Plus+'s scripts, beside the list. On Windows,
+// packs and folders can be dropped on the executable. On macOS, they can be dropped on Sppwav.app.
 
 #include <algorithm>
 #include <cstdio>
@@ -42,7 +43,7 @@ struct Tool
 void PrintUsage(std::FILE* out)
 {
     std::fputs(
-        "usage: sppwav [options] <pack.spp | folder> [...]\n"
+        "usage: sppwav [options] <pack.spp | folder | clips.tsv> [...]\n"
         "\n"
         "sppwav: export the clips of a DS or 3DS voice pack (.spp) to WAV files, and\n"
         "import WAV files back into the pack.\n"
@@ -59,6 +60,11 @@ void PrintUsage(std::FILE* out)
         "clips stay as they are. A WAV file must be 16-bit mono at 32728 Hz. A WAV file\n"
         "that is unchanged since the export keeps the clip's bytes.\n"
         "\n"
+        "clips.tsv, with --scripts, imports the text of its rows into a copy of New Love\n"
+        "Plus+'s scripts, and writes the scripts with a changed line to the folder\n"
+        "<list>_scripts beside it. A row sets the text of its line. The clip column\n"
+        "can't be changed.\n"
+        "\n"
         "options:\n"
         "  -o, --output DIR  write to DIR (one input only)\n"
         "  --pack FILE       import into a copy of the pack FILE, not of the one that\n"
@@ -66,9 +72,10 @@ void PrintUsage(std::FILE* out)
         "  --lip FILE        the lip-sync file (.lip) of a 3DS pack, for an import that\n"
         "                    changes a clip's length (default: the one beside the pack\n"
         "                    or in SystemData/Lipsync of the game's files)\n"
-        "  --scripts DIR     export a 3DS pack with clips.tsv, a list of the lines that\n"
-        "                    play each clip, from New Love Plus+'s scripts (.dbin2) in\n"
-        "                    DIR and the folders below it\n"
+        "  --scripts DIR     New Love Plus+'s scripts (.dbin2) in DIR and the folders\n"
+        "                    below it. With a 3DS pack, export clips.tsv, a list of\n"
+        "                    the lines that play each clip. With clips.tsv, import\n"
+        "                    its text into a copy of the scripts\n"
         "  --jobs N          use N threads, from 1 to 1024 (default: all)\n"
         "  --version         show the version\n"
         "  -h, --help        show this help\n",
@@ -119,7 +126,7 @@ bool ExportsOverAnInput(const std::vector<fs::path>& paths, const sppwav::tool::
     for (const fs::path& pack : paths)
     {
         std::error_code error;
-        if (!fs::is_regular_file(pack, error))
+        if (!fs::is_regular_file(pack, error) || sppwav::tool::IsList(pack))
         {
             continue;
         }
@@ -139,13 +146,18 @@ bool ExportsOverAnInput(const std::vector<fs::path>& paths, const sppwav::tool::
     return false;
 }
 
-// Exports the pack at `path`, or imports the folder there. Returns the exit code.
+// Exports the pack at `path`, or imports the folder or the list there. Returns the exit code.
 int RunInput(const fs::path& path, const sppwav::tool::Options& options)
 {
     std::error_code error;
     if (fs::is_directory(path, error))
     {
         return sppwav::tool::ImportFolder(path, options);
+    }
+
+    if (fs::is_regular_file(path, error) && sppwav::tool::IsList(path))
+    {
+        return sppwav::tool::ImportList(path, options);
     }
 
     if (fs::is_regular_file(path, error))
@@ -180,6 +192,10 @@ int Run(int argc, char** argv)
     for (const std::string& input : inputs)
     {
         paths.push_back(xsflib::rip::InputPath(input));
+        if (sppwav::tool::IsList(paths.back()))
+        {
+            options.lists.push_back(paths.back());
+        }
     }
 
     if (ExportsOverAnInput(paths, options))

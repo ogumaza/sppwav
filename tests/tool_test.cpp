@@ -7,7 +7,7 @@
 //     sppwav_tool_test                   runs the tests
 //     sppwav_tool_test --write <folder>  empties <folder> and writes the files of the sppwav_cli tests into it: the
 //                                        small packs, two packs whose clips aren't whole frames, folders of WAV
-//                                        files that the import refuses, and folders of scripts
+//                                        files that the import refuses, folders of scripts, and lists of clips
 
 #include "tool.h"
 
@@ -21,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -113,28 +114,66 @@ void WriteSmallPack(const fs::path& folder)
     XSFLIB_REQUIRE(!xsflib::WriteFile(folder / "Voice.lip", sppwav::testing::LipSyncFile(lengths)));
 }
 
+// The lines of a/one.dbin2 of WriteScripts.
+std::vector<sppwav::testing::ScriptLine> OneLines()
+{
+    return {{.parts = {0x4000, 0x0001}, .voices = {{2, 0}, {0, 100}}}, {.parts = {2}, .voices = {{2, 0}, {3, 0}}}};
+}
+
+// a/one.dbin2 of WriteScripts, with the text of its line 1.
+std::vector<uint8_t> OneScript(std::string_view last)
+{
+    return sppwav::testing::BuildScript({sppwav::testing::BuildBlock(OneLines(), {"Voice", "Both", last})});
+}
+
+// The list of clips of the small pack and the scripts of WriteScripts, with the text of a/one.dbin2's line 1.
+std::string ListOfClips(std::string_view last)
+{
+    return "clip\tscript\tline\ttext\n"
+           "0\tTWO.DBIN2\t0\tTwo\\nrows\n"
+           "0\ta/one.dbin2\t0\tBoth\n"
+           "1\t\t\t\n"
+           "2\ta/one.dbin2\t0\tBoth\n"
+           "2\ta/one.dbin2\t1\t" +
+           std::string(last) + "\n";
+}
+
 // Writes two folders of scripts for the small pack into `folder`. `scripts` has a/one.dbin2 and TWO.DBIN2, whose lines
 // play the clips 0 and 2, a file of another kind, and ._one.dbin2, a file of the kind that macOS keeps beside a file on
-// a drive without extended attributes. `broken_scripts` has the first of them and a file that isn't a script.
+// a drive without extended attributes. `broken_scripts` has the first of them and a file that isn't a script. `lists`
+// has the lists of clips of the sppwav_cli tests: unchanged, with a changed line, with a first row that isn't the names
+// of the columns, and with a row of five columns. `lists/expected` has the script that the changed list gives.
+// `lists/layered` has a copy of the scripts, as a folder of files that replace the game's files has.
 void WriteScripts(const fs::path& folder)
 {
-    using sppwav::testing::ScriptBlock;
-    using sppwav::testing::ScriptFile;
-    const std::vector<uint8_t> one = ScriptFile({ScriptBlock(
-        {{.parts = {0x4000, 0x0001}, .voices = {{2, 0}, {0, 100}}}, {.parts = {2}, .voices = {{2, 0}, {3, 0}}}},
-        {"Voice", "Both", "Last"})});
-    const std::vector<uint8_t> two = ScriptFile({ScriptBlock({{.parts = {0}, .voices = {{0, 0}}}}, {"Two\nrows"})});
+    const std::vector<uint8_t> one = OneScript("Last");
+    const std::vector<uint8_t> two = sppwav::testing::BuildScript(
+        {sppwav::testing::BuildBlock({{.parts = {0}, .voices = {{0, 0}}}}, {"Two\nrows"})});
     const fs::path scripts = folder / "scripts";
     const fs::path broken = folder / "broken_scripts";
+    const fs::path lists = folder / "lists";
+    const auto write_text = [](const fs::path& file, const std::string& text)
+    {
+        XSFLIB_REQUIRE(!xsflib::WriteFile(file, std::vector<uint8_t>(text.begin(), text.end())));
+    };
 
     fs::create_directories(scripts / "a");
     fs::create_directories(broken);
+    fs::create_directories(lists / "expected" / "a");
+    fs::create_directories(lists / "layered" / "a");
     XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "a" / "one.dbin2", one));
     XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "a" / "one.sbin2", std::vector<uint8_t>(16)));
     XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "a" / "._one.dbin2", std::vector<uint8_t>(82)));
     XSFLIB_REQUIRE(!xsflib::WriteFile(scripts / "TWO.DBIN2", two));
     XSFLIB_REQUIRE(!xsflib::WriteFile(broken / "one.dbin2", one));
     XSFLIB_REQUIRE(!xsflib::WriteFile(broken / "bad.dbin2", std::vector<uint8_t>(16)));
+    write_text(lists / "unchanged.tsv", ListOfClips("Last"));
+    write_text(lists / "edited.tsv", ListOfClips("Last, edited"));
+    write_text(lists / "bad_header.tsv", "clip,script,line,text\n");
+    write_text(lists / "bad_row.tsv", "clip\tscript\tline\ttext\n2\ta/one.dbin2\t1\tLast\textra\n");
+    XSFLIB_REQUIRE(!xsflib::WriteFile(lists / "expected" / "a" / "one.dbin2", OneScript("Last, edited")));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(lists / "layered" / "a" / "one.dbin2", one));
+    XSFLIB_REQUIRE(!xsflib::WriteFile(lists / "layered" / "TWO.DBIN2", two));
 }
 
 sppwav::tool::Options Options()
@@ -728,6 +767,67 @@ void TestRefusedScripts()
     XSFLIB_CHECK(fs::exists(wavs / "2.wav") && fs::exists(wavs / "clips.tsv" / "folder"));
 }
 
+// The import of a list's text into the scripts: only the scripts with a changed line are written, at their paths below
+// the folder of the scripts, into <list>_scripts or --output. An unchanged list writes nothing.
+void TestListImport()
+{
+    const xsflib::testing::TempFolder temp("sppwav_list_import");
+    WriteScripts(temp.Path());
+    sppwav::tool::Options with_scripts = Options();
+    with_scripts.scripts = temp.Path() / "scripts";
+    const fs::path lists = temp.Path() / "lists";
+
+    const int imported = sppwav::tool::ImportList(lists / "edited.tsv", with_scripts);
+
+    XSFLIB_CHECK(imported == 0);
+    XSFLIB_CHECK(ReadTestFile(lists / "edited_scripts" / "a" / "one.dbin2") == OneScript("Last, edited"));
+    XSFLIB_CHECK(!fs::exists(lists / "edited_scripts" / "TWO.DBIN2"));
+
+    XSFLIB_CHECK(sppwav::tool::ImportList(lists / "unchanged.tsv", with_scripts) == 0);
+    XSFLIB_CHECK(!fs::exists(lists / "unchanged_scripts"));
+
+    with_scripts.output = temp.Path() / "out";
+    XSFLIB_CHECK(sppwav::tool::ImportList(lists / "edited.tsv", with_scripts) == 0);
+    XSFLIB_CHECK(ReadTestFile(temp.Path() / "out" / "a" / "one.dbin2") == OneScript("Last, edited"));
+}
+
+// The lists that the import refuses as a whole, and the rows and the scripts that fail: nothing is written.
+void TestRefusedLists()
+{
+    const xsflib::testing::TempFolder temp("sppwav_refused_lists");
+    WriteScripts(temp.Path());
+    sppwav::tool::Options with_scripts = Options();
+    const fs::path lists = temp.Path() / "lists";
+    const auto error = [&](const char* list)
+    {
+        return xsflib::testing::ErrorOf<std::runtime_error>([&]
+                                                            { sppwav::tool::ImportList(lists / list, with_scripts); });
+    };
+
+    XSFLIB_CHECK(error("edited.tsv") ==
+                 "a list imports its text into the scripts of New Love Plus+. Name their folder with --scripts.");
+    with_scripts.scripts = temp.Path() / "scripts";
+    XSFLIB_CHECK(error("bad_header.tsv").starts_with("the first row isn't the names of the columns of clips.tsv"));
+    for (const fs::path& output : {temp.Path() / "scripts", temp.Path() / "scripts" / "a" / "new"})
+    {
+        with_scripts.output = output;
+        XSFLIB_CHECK(error("edited.tsv") == "the output folder " + xsflib::Utf8(output) +
+                                                " is in the folder of the scripts. A later export would read the "
+                                                "scripts written there as the game's. Choose another folder.");
+    }
+
+    with_scripts.output.clear();
+    XSFLIB_CHECK(sppwav::tool::ImportList(lists / "bad_row.tsv", with_scripts) == 1);
+    XSFLIB_CHECK(!fs::exists(lists / "bad_row_scripts"));
+
+    // A list of the broken scripts: bad.dbin2 can't be read, and one.dbin2 has no line 2.
+    const std::string rows = "clip\tscript\tline\ttext\n2\tbad.dbin2\t0\tx\n2\tone.dbin2\t1\tNew\n0\tone.dbin2\t2\tx\n";
+    XSFLIB_REQUIRE(!xsflib::WriteFile(lists / "broken.tsv", std::vector<uint8_t>(rows.begin(), rows.end())));
+    with_scripts.scripts = temp.Path() / "broken_scripts";
+    XSFLIB_CHECK(sppwav::tool::ImportList(lists / "broken.tsv", with_scripts) == 1);
+    XSFLIB_CHECK(!fs::exists(lists / "broken_scripts"));
+}
+
 // The names of an export have the digits of the highest clip number: 00.wav to 10.wav for a pack of 11 clips.
 void TestNumberDigits()
 {
@@ -808,6 +908,8 @@ int main(int argc, char** argv)
                                         TestLipSyncSearch();
                                         TestClipList();
                                         TestRefusedScripts();
+                                        TestListImport();
+                                        TestRefusedLists();
                                         TestNumberDigits();
                                         TestExportFailure();
                                     });
